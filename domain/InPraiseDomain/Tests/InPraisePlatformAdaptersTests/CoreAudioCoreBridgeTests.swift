@@ -663,7 +663,7 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
         let box = try XCTUnwrap(cabi.firstBox())
 
         let nanChannelMix = ChannelMix(enabled: true, muted: false, volume: .nan, gain: 1.0, pan: 0.0)
-        let infBusMix = BusMix(enabled: true, solo: false, volume: 0.8, gain: .infinity, pan: 0.0)
+        let infBusMix = BusMix(enabled: true, volume: 0.8, pan: 0.0, solo: false, gain: .infinity)
 
         XCTAssertEqual(bridge.setChannelMix(slotIndex: 0, mix: nanChannelMix), .rejectedInvalid)
         XCTAssertEqual(bridge.setChannelMix(slotIndex: LivePatchState.maxSlots, mix: ChannelMix()), .rejectedInvalid)
@@ -799,7 +799,7 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
                     sampleRate: 48_000,
                     sampleTime: 0
                 )
-                bridge.renderCallback(expectedGeneration: gen)(buf, false)
+                bridge.renderCallback(expectedGeneration: gen, buffer: buf, renderDurationNs: 1000, hostDiscontinuity: false)
             }
         }
         bridge.beginStop()
@@ -856,7 +856,8 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
         let cabi = FakeAudioCoreCABI()
         let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
         let box = try XCTUnwrap(cabi.firstBox())
-        let session = PresetStateSession(patchState: LivePatchState())
+        let sceneA = PresetState(id: "scene-a", name: "A", snapshot: PresetStateSnapshot())
+        let session = PresetStateSession(states: [sceneA], activeId: "scene-a", patchState: LivePatchState())
         let coordinator = try FeatureARuntimeCoordinator(
             session: session,
             midiOutput: bridge,
@@ -868,7 +869,7 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
             .pendingAsync
         )
         XCTAssertEqual(
-            coordinator.updateBusMix(busIndex: 1, mix: BusMix(enabled: true, solo: true, volume: 0.7, gain: 1.0, pan: 0.2)),
+            coordinator.updateBusMix(busIndex: 1, mix: BusMix(enabled: true, volume: 0.7, pan: 0.2, solo: true, gain: 1.0)),
             .pendingAsync
         )
         XCTAssertEqual(coordinator.updateSoloSlots([0, 2]), .pendingAsync)
@@ -892,16 +893,19 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
                     sampleRate: 48_000,
                     sampleTime: 0
                 )
-                bridge.renderCallback(expectedGeneration: gen)(buf, false)
+                bridge.renderCallback(expectedGeneration: gen, buffer: buf, renderDurationNs: 1000, hostDiscontinuity: false)
             }
         }
         bridge.beginStop()
 
         // Reconciling applied epoch must not mark state dirty or trigger autosave feedback.
-        session.clearActiveStateDirty()
+        session.overwriteActive()
+        let overwriteCountBeforeSync = session.overwriteCount
+        XCTAssertFalse(session.activeStateDirty)
         XCTAssertEqual(coordinator.syncAppliedPatchEpoch(), 4)
         XCTAssertEqual(coordinator.lastObservedPatchEpoch, 4)
         XCTAssertFalse(session.activeStateDirty)
+        XCTAssertEqual(session.overwriteCount, overwriteCountBeforeSync)
 
         // Asynchronous C ABI rejection propagates to coordinator.rejectedPatchUpdateCount.
         box.lock.lock()

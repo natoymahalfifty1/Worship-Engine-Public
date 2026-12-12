@@ -105,11 +105,22 @@ struct SwiftConsumerSmoke {
             exit(1)
         }
 
-        guard wk_core_enter_callback(core, generation) else {
+        guard wk_core_enter_callback(core, gen) else {
             fputs("FAIL: wk_core_enter_callback (patch render) failed\n", stderr)
             exit(1)
         }
-        wk_core_render(core, &renderBuf, 200_000, false)
+        left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                var patchRenderBuf = WKAudioRenderBuffer(
+                    left: lPtr.baseAddress,
+                    right: rPtr.baseAddress,
+                    frameCount: 256,
+                    sampleRate: 48000.0,
+                    sampleTime: 256
+                )
+                wk_core_render(core, &patchRenderBuf, 200_000, false)
+            }
+        }
         wk_core_leave_callback(core)
 
         let snapshotPtr = UnsafeMutablePointer<WKAudioPatchSnapshot>.allocate(capacity: 1)
