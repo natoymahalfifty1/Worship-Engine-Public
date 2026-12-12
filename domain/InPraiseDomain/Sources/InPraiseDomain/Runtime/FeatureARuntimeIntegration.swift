@@ -430,7 +430,7 @@ public final class FeatureARuntimeCoordinator {
             let beforeWheel = session.currentModWheel
             session.apply(state: target)
             if let patch = session.patchState {
-                submitPatchToOutput(patch, flags: PatchUpdateFlags.from(options: session.options, includeMaster: true), isFadeFrame: false)
+                submitPatchToOutput(patch, flags: PatchUpdateFlags.from(options: session.options), isFadeFrame: false)
             }
             if !session.keepCurrentModWheel || session.currentModWheel != beforeWheel {
                 midiOutput.send(.modWheel(channel: channel, value: session.currentModWheel))
@@ -476,7 +476,7 @@ public final class FeatureARuntimeCoordinator {
 
         if rawProgress >= 1.0 || !session.transitioning {
             if let patch = session.patchState {
-                submitPatchToOutput(patch, flags: PatchUpdateFlags.from(options: session.options, includeMaster: true), isFadeFrame: false)
+                submitPatchToOutput(patch, flags: PatchUpdateFlags.from(options: session.options), isFadeFrame: false)
             }
             scheduledFrame = nil
             try? persist()
