@@ -1,0 +1,60 @@
+name: Audio Core C++17 Tests
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'audio-core/**'
+      - 'domain/InPraiseDomain/scripts/check_rt_safety.py'
+      - '.github/workflows/audio-core-tests.yml'
+  pull_request:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'audio-core/**'
+      - 'domain/InPraiseDomain/scripts/check_rt_safety.py'
+      - '.github/workflows/audio-core-tests.yml'
+
+jobs:
+  audio-core-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Audio Core (Release)
+        run: cmake -S audio-core -B build-core -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-fstack-usage
+      - name: Build Audio Core & Tests
+        run: cmake --build build-core
+      - name: Run CTest
+        run: ctest --test-dir build-core --output-on-failure --verbose
+      - name: Report Compiler Render Stack Usage
+        shell: bash
+        run: find build-core -name '*.su' -type f -print -exec cat {} \;
+      - name: Configure and Run Audio Core Tests with UBSan
+        run: |
+          cmake -S audio-core -B build-core-ubsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=undefined -fno-sanitize-recover=undefined"
+          cmake --build build-core-ubsan
+          ctest --test-dir build-core-ubsan --output-on-failure --verbose
+      - name: Configure and Run Audio Core Tests with AddressSanitizer
+        run: |
+          cmake -S audio-core -B build-core-asan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
+          cmake --build build-core-asan
+          ctest --test-dir build-core-asan --output-on-failure --verbose
+      - name: Configure and Run Audio Core Tests with ThreadSanitizer
+        run: |
+          cmake -S audio-core -B build-core-tsan -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          cmake --build build-core-tsan
+          ctest --test-dir build-core-tsan --output-on-failure --verbose -E '^tinysoundfont_parser_audit$'
+      - name: Build Apple XCFramework (macOS, iOS Simulator arm64, iOS Device arm64)
+        run: bash audio-core/scripts/build_apple_xcframework.sh
+      - name: Verify TinySoundFont Integration Contract
+        run: python3 audio-core/scripts/check_tsf_integration.py
+      - name: Verify Swift & Objective-C++ Consumer Import and Linking
+        run: bash audio-core/scripts/verify_apple_consumer.sh
+      - name: Run RT-Safety and Domain Boundary Static Checks
+        run: python3 domain/InPraiseDomain/scripts/check_rt_safety.py

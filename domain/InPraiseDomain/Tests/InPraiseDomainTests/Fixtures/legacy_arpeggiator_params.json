@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "direction": "up",
+  "rate": "sixteenth",
+  "octaves": 2,
+  "variation": 1,
+  "gate": 78.0,
+  "swing": 0.0,
+  "latch": false,
+  "velocitySteps": [100, 80, 90, 75],
+  "velocityPresetID": "classicCycle01",
+  "patternLength": 8
+}

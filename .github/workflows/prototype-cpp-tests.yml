@@ -1,0 +1,29 @@
+name: Prototype C++17 Tests
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'prototypes/audio-host-eval/**'
+      - '.github/workflows/prototype-cpp-tests.yml'
+  pull_request:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'prototypes/audio-host-eval/**'
+      - '.github/workflows/prototype-cpp-tests.yml'
+
+jobs:
+  cpp-tests-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure CMake
+        run: cmake -S prototypes/audio-host-eval -B build-proto -DCMAKE_BUILD_TYPE=Release
+      - name: Build C++17 Bridge & Tests
+        run: cmake --build build-proto
+      - name: Run CTest
+        run: ctest --test-dir build-proto --output-on-failure --verbose

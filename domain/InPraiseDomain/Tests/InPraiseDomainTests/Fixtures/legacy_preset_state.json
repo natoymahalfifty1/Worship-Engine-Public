@@ -1,0 +1,13 @@
+{
+  "id": "legacy-state-1",
+  "name": "Intro",
+  "snapshot": {
+    "soloSlots": [0],
+    "slots": [
+      { "slotId": "slot-0", "level": 0.85 }
+    ],
+    "buses": [
+      { "busId": "bus-0", "level": 1.0 }
+    ]
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "id": "feature-a-state-1",
+  "name": "Chorus",
+  "snapshot": {
+    "soloSlots": [],
+    "slots": [
+      { "slotID": "slot-0", "level": 0.9 }
+    ],
+    "buses": [
+      { "id": "bus-1", "level": 0.75 }
+    ],
+    "modWheel": 96
+  }
+}

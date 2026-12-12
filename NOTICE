@@ -1,0 +1,16 @@
+Worship-Engine — Third-Party Notices
+
+This project incorporates or references the following third-party components,
+each governed by its own license terms:
+
+1. TinySoundFont (v0.9, pinned commit a3621a19c6504885cd9583e6e26c35bc954fc8ec)
+   - License: MIT License
+   - License File: audio-core/licenses/tinysoundfont/LICENSE
+   - Copyright (C) 2017-2023 Bernhard Schelling (Based on SFZero, Copyright (C) 2012 Steve Folta)
+   - Integration: Fetched at CMake configure time with a local skip-failure guard
+     patch (`audio-core/cmake/PatchPinnedTinySoundFont.cmake`).
+
+2. libmp3lame (LAME MP3 Encoder)
+   - Status: NOT bundled in this repository.
+   - Note: Future MP3 encoding support remains subject to LGPL compliance review
+     prior to distribution.

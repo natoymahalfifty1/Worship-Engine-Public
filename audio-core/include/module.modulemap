@@ -1,0 +1,4 @@
+module InPraiseCore {
+    header "inpraise_audio_core.h"
+    export *
+}

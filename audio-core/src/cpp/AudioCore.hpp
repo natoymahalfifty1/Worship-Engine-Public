@@ -1,0 +1,319 @@
+#pragma once
+
+#include "TransportAndArp.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+
+namespace inpraise::core {
+
+/// Control-thread-owned immutable instrument payload. The opaque payload and its
+/// destruction callback are supplied by a future instrument implementation;
+/// this type does not parse SoundFonts or render audio.
+class InstrumentBundle {
+public:
+    using PayloadDestroy = void (*)(void*) noexcept;
+
+    /// Transfers payload ownership only when a bundle is returned. A non-null
+    /// payload requires a destroy callback. On failure, the caller retains and
+    /// must reclaim the payload.
+    static std::unique_ptr<InstrumentBundle> create(
+        void* payload,
+        size_t accountedBytes,
+        PayloadDestroy destroy) noexcept {
+        if (payload != nullptr && destroy == nullptr) {
+            return {};
+        }
+        return std::unique_ptr<InstrumentBundle>(
+            new (std::nothrow) InstrumentBundle(payload, accountedBytes, destroy));
+    }
+
+    InstrumentBundle(const InstrumentBundle&) = delete;
+    InstrumentBundle& operator=(const InstrumentBundle&) = delete;
+    ~InstrumentBundle() {
+        if (payload_ != nullptr && destroy_ != nullptr) {
+            destroy_(payload_);
+        }
+    }
+
+    const void* payload() const noexcept { return payload_; }
+    size_t accountedBytes() const noexcept { return accountedBytes_; }
+
+private:
+    InstrumentBundle(void* payload, size_t accountedBytes, PayloadDestroy destroy) noexcept
+        : payload_(payload), accountedBytes_(accountedBytes), destroy_(destroy) {}
+
+    void* const payload_;
+    const size_t accountedBytes_;
+    const PayloadDestroy destroy_;
+};
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "std::atomic<uint64_t> must be lock-free");
+static_assert(std::atomic<uint32_t>::is_always_lock_free, "std::atomic<uint32_t> must be lock-free");
+static_assert(std::atomic<uint8_t>::is_always_lock_free, "std::atomic<uint8_t> must be lock-free");
+static_assert(std::atomic<bool>::is_always_lock_free, "std::atomic<bool> must be lock-free");
+static_assert(std::atomic<double>::is_always_lock_free, "std::atomic<double> must be lock-free");
+static_assert(std::atomic<float>::is_always_lock_free, "std::atomic<float> must be lock-free");
+
+struct AudioFormatContract {
+    double sampleRate{48000.0};
+    uint32_t channelCount{2};
+    uint32_t maxFramesPerSlice{1024};
+
+    bool isValid() const noexcept;
+};
+
+struct MidiWireEvent {
+    uint8_t status{0};
+    uint8_t data1{0};
+    uint8_t data2{0};
+    uint32_t sampleOffset{0};
+    uint64_t enqueueSeq{0};
+};
+
+struct CoreMetricsSnapshot {
+    double sampleRate{0.0};
+    uint32_t channelCount{2};
+    uint32_t lastFrameCount{0};
+    uint64_t callbackCount{0};
+    uint64_t xrunCount{0};
+    uint64_t queuedMidiEvents{0};
+    uint64_t droppedMidiEvents{0};
+    uint64_t lastRenderNs{0};
+    uint64_t maxRenderNs{0};
+    uint8_t currentModWheel{0};
+    uint64_t appliedResetEpoch{0};
+    double currentBeat{0.0};
+    double currentBpm{120.0};
+    uint64_t transportSamples{0};
+    uint64_t transportDiscontinuities{0};
+    uint64_t invalidMidiOffsets{0};
+    uint64_t droppedArpCommands{0};
+    uint64_t dispatchedMidiEvents{0};
+    uint64_t arpClockId{0};
+    uint64_t arpSequenceIndex{0};
+    uint64_t arpPulseIndex{0};
+    uint64_t arpRejectedCallbacks{0};
+    uint64_t droppedBlockEvents{0};
+    uint64_t droppedTraceEvents{0};
+    uint64_t releaseReserveOverflows{0};
+    uint64_t panicRecoveryCount{0};
+    uint32_t activeNoteCount{0};
+    uint64_t rejectedOversizedRenderRequests{0};
+};
+
+/// Preallocated, fixed-capacity lock-free SPSC ring buffer (power-of-two capacity).
+template <typename T, uint32_t Capacity = 1024>
+class SpscRing {
+    static_assert((Capacity & (Capacity - 1U)) == 0U && Capacity >= 2U, "Capacity must be power of two");
+
+public:
+    bool push(const T& ev) noexcept {
+        const uint64_t w = writeIdx_.load(std::memory_order_relaxed);
+        const uint64_t r = readIdx_.load(std::memory_order_acquire);
+        if ((w - r) >= Capacity) {
+            dropped_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        storage_[w & (Capacity - 1U)] = ev;
+        writeIdx_.store(w + 1U, std::memory_order_release);
+        return true;
+    }
+
+    bool peek(T& out) const noexcept {
+        const uint64_t r = readIdx_.load(std::memory_order_relaxed);
+        const uint64_t w = writeIdx_.load(std::memory_order_acquire);
+        if (r == w) {
+            return false;
+        }
+        out = storage_[r & (Capacity - 1U)];
+        return true;
+    }
+
+    bool pop(T& out) noexcept {
+        const uint64_t r = readIdx_.load(std::memory_order_relaxed);
+        const uint64_t w = writeIdx_.load(std::memory_order_acquire);
+        if (r == w) {
+            return false;
+        }
+        out = storage_[r & (Capacity - 1U)];
+        readIdx_.store(r + 1U, std::memory_order_release);
+        return true;
+    }
+
+    void reset() noexcept {
+        writeIdx_.store(0, std::memory_order_relaxed);
+        readIdx_.store(0, std::memory_order_relaxed);
+        dropped_.store(0, std::memory_order_relaxed);
+    }
+
+    uint64_t queuedCount() const noexcept {
+        const uint64_t w = writeIdx_.load(std::memory_order_acquire);
+        const uint64_t r = readIdx_.load(std::memory_order_acquire);
+        return w - r;
+    }
+
+    uint64_t droppedCount() const noexcept {
+        return dropped_.load(std::memory_order_relaxed);
+    }
+
+private:
+    std::array<T, Capacity> storage_{};
+    std::atomic<uint64_t> writeIdx_{0};
+    std::atomic<uint64_t> readIdx_{0};
+    std::atomic<uint64_t> dropped_{0};
+};
+
+template <uint32_t Capacity = 1024>
+using SpscMidiRing = SpscRing<MidiWireEvent, Capacity>;
+
+/// Portable, Apple-framework-free C++17 audio core foundation.
+class AudioCore {
+public:
+    explicit AudioCore(const AudioFormatContract& format = AudioFormatContract{}) noexcept;
+    ~AudioCore();
+
+    bool areAllRtAtomicsLockFree() const noexcept;
+
+    bool prepare(const AudioFormatContract& format) noexcept;
+    AudioFormatContract format() const noexcept { return format_; }
+
+    uint64_t beginSession() noexcept;
+    void beginStop() noexcept;
+    /// Closes admission and reclaims engine-owned bundles on the caller thread.
+    /// Returns false while callbacks remain active; call again after quiescence.
+    /// The host must first stop future API calls and producers.
+    bool shutdown() noexcept;
+    bool enterCallback(uint64_t expectedGeneration) noexcept;
+    void leaveCallback() noexcept;
+    uint32_t activeCallbacks() const noexcept;
+
+    bool enqueueMidi(const MidiWireEvent& ev) noexcept;
+    bool enqueueArpCommand(const ArpCommand& cmd) noexcept;
+    /// Control/worker producer; concurrent producers are serialized internally.
+    /// Transfers ownership to the bounded control-to-audio queue on success.
+    bool publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noexcept;
+    /// Control/worker consumer; concurrent control callers are serialized
+    /// through dequeue and destruction. PayloadDestroy must not re-enter AudioCore.
+    bool collectRetiredInstrument() noexcept;
+    bool popDispatchedMidi(MidiWireEvent& out) noexcept;
+    void setModWheel(uint8_t value) noexcept;
+    void setMasterGain(float linearGain) noexcept;
+
+    /// Single-consumer render entry point. Oversized slices are fully zeroed and rejected.
+    /// Current implementation has prepared event scratch; allocation/lock guarantees are
+    /// not asserted until dedicated runtime instrumentation verifies them.
+    void render(
+        float* outLeft,
+        float* outRight,
+        uint32_t frameCount,
+        double sampleRate,
+        uint64_t renderDurationNs,
+        bool hostDiscontinuity,
+        uint64_t sampleTime = std::numeric_limits<uint64_t>::max()) noexcept;
+
+    AudioThreadArpScheduler& arpSchedulerForTest() noexcept { return arpScheduler_; }
+    const AudioThreadBeatTransport& transportForTest() const noexcept { return transport_; }
+
+    void resetMetrics() noexcept;
+    bool trySnapshot(CoreMetricsSnapshot& out, uint32_t maxAttempts = 64U) const noexcept;
+    CoreMetricsSnapshot snapshot() const noexcept;
+
+    static constexpr size_t kNormalEventCapacity = 1024U;
+    static constexpr size_t kReleaseEventCapacity = 1024U;
+    static constexpr size_t kMergedEventCapacity = kNormalEventCapacity + kReleaseEventCapacity;
+    static constexpr size_t renderWorkspaceBytes() noexcept {
+        return sizeof(TimedMidiEvent) * (kNormalEventCapacity + kReleaseEventCapacity + kMergedEventCapacity);
+    }
+
+private:
+    static constexpr uint32_t kInstrumentQueueCapacity = 4U;
+    void applyInstrumentPublicationAtBlockBoundary() noexcept;
+
+    struct RenderWorkspace {
+        std::array<TimedMidiEvent, kNormalEventCapacity> normalEvents{};
+        std::array<TimedMidiEvent, kReleaseEventCapacity> releaseEvents{};
+        std::array<TimedMidiEvent, kMergedEventCapacity> mergedEvents{};
+    };
+
+    AudioFormatContract format_{};
+    // Protects the logical producer shared by MIDI and ARP rings. Never acquired by render().
+    mutable std::mutex producerMutex_{};
+    // Control-side only; serializes retirement dequeue with shutdown draining.
+    std::mutex retirementConsumerMutex_{};
+    SpscMidiRing<1024> midiRing_{};
+    SpscRing<ArpCommand, 512> arpCommandRing_{};
+    // Runtime SPSC owner is render/audio; shutdown may drain only after callback
+    // quiescence. Control producer callers are serialized by producerMutex_.
+    SpscRing<InstrumentBundle*, kInstrumentQueueCapacity> instrumentPublicationRing_{};
+    SpscRing<InstrumentBundle*, kInstrumentQueueCapacity> retiredInstrumentRing_{};
+    InstrumentBundle* activeInstrument_{nullptr};
+    SpscMidiRing<2048> dispatchedTraceRing_{};
+    RenderWorkspace renderWorkspace_{};
+
+    AudioThreadBeatTransport transport_{};
+    AudioThreadArpScheduler arpScheduler_{};
+    uint64_t invalidMidiOffsets_{0};
+    uint64_t nextEnqueueSeq_{1};
+    uint64_t dispatchedMidiEvents_{0};
+    uint64_t droppedBlockEvents_{0};
+    uint64_t releaseReserveOverflows_{0};
+    uint64_t panicRecoveryCount_{0};
+    uint16_t pendingPanicChannelMask_{0};
+    std::array<std::array<uint64_t, 2>, 16> activeNotesMask_{};
+    uint32_t activeNoteCount_{0};
+    uint64_t rejectedOversizedRenderRequests_{0};
+
+    std::atomic<uint8_t> modWheel_{0};
+    std::atomic<float> masterGain_{1.0f};
+    std::atomic<uint64_t> requestedResetEpoch_{0};
+    uint64_t appliedResetEpoch_{0};
+    std::atomic<uint64_t> requestedSessionResetEpoch_{0};
+    uint64_t appliedSessionResetEpoch_{0};
+
+    std::atomic<uint64_t> sessionGeneration_{1};
+    std::atomic<bool> sessionActive_{false};
+    std::atomic<uint32_t> activeCallbacks_{0};
+    std::atomic<bool> shutdownRequested_{false};
+    bool shutdownComplete_{false}; // protected by producerMutex_
+
+    // Single-writer RT metrics seqlock.
+    std::atomic<uint64_t> seq_{0};
+    std::atomic<double> metricSampleRate_{0.0};
+    std::atomic<uint32_t> metricChannelCount_{2};
+    std::atomic<uint32_t> metricLastFrameCount_{0};
+    std::atomic<uint64_t> metricCallbackCount_{0};
+    std::atomic<uint64_t> metricXrunCount_{0};
+    std::atomic<uint64_t> metricQueuedMidi_{0};
+    std::atomic<uint64_t> metricDroppedMidi_{0};
+    std::atomic<uint64_t> metricLastRenderNs_{0};
+    std::atomic<uint64_t> metricMaxRenderNs_{0};
+    std::atomic<uint8_t> metricModWheel_{0};
+    std::atomic<uint64_t> metricAppliedResetEpoch_{0};
+    std::atomic<double> metricCurrentBeat_{0.0};
+    std::atomic<double> metricCurrentBpm_{120.0};
+    std::atomic<uint64_t> metricTransportSamples_{0};
+    std::atomic<uint64_t> metricTransportDiscontinuities_{0};
+    std::atomic<uint64_t> metricInvalidMidiOffsets_{0};
+    std::atomic<uint64_t> metricDroppedArpCommands_{0};
+    std::atomic<uint64_t> metricDispatchedMidiEvents_{0};
+    std::atomic<uint64_t> metricArpClockId_{0};
+    std::atomic<uint64_t> metricArpSequenceIndex_{0};
+    std::atomic<uint64_t> metricArpPulseIndex_{0};
+    std::atomic<uint64_t> metricArpRejectedCallbacks_{0};
+    std::atomic<uint64_t> droppedBlockEventsAtomic_{0};
+    std::atomic<uint64_t> metricDroppedBlockEvents_{0};
+    std::atomic<uint64_t> metricDroppedTraceEvents_{0};
+    std::atomic<uint64_t> metricReleaseReserveOverflows_{0};
+    std::atomic<uint64_t> metricPanicRecoveryCount_{0};
+    std::atomic<uint32_t> metricActiveNoteCount_{0};
+    std::atomic<uint64_t> metricRejectedOversizedRenderRequests_{0};
+};
+
+} // namespace inpraise::core

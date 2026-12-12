@@ -1,0 +1,45 @@
+{
+  "id": "partial-older-state",
+  "name": "Partial Legacy",
+  "snapshot": {
+    "soloSlots": [],
+    "slots": [
+      {
+        "slotID": "slot-0",
+        "mix": {},
+        "tone": {
+          "eq": {},
+          "velocity": { "profile": null, "customCurvePoints": null },
+          "channelEQ": {},
+          "compressor": {},
+          "vintageCompress": {},
+          "gain": {},
+          "bitCrusher": {},
+          "pitchShifter": {},
+          "chorus": {},
+          "tremolo": {},
+          "pulse": {},
+          "echoDelay": {},
+          "reverb": {},
+          "bigReverb": { "style": null },
+          "shimmerVerb": {},
+          "ambientVerb": {}
+        },
+        "arpeggiator": null,
+        "chordTrigger": {},
+        "midiTransposer": {},
+        "transpose": null,
+        "engineType": null
+      }
+    ],
+    "buses": [
+      {
+        "id": "bus-0",
+        "mix": {},
+        "tone": {},
+        "midi": null
+      }
+    ],
+    "modWheel": null
+  }
+}

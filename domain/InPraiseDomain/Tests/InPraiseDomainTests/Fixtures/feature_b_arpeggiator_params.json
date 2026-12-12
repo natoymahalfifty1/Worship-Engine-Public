@@ -1,0 +1,14 @@
+{
+  "enabled": true,
+  "direction": "asPlayed",
+  "rate": "eighthTriplet",
+  "octaves": 1,
+  "variation": 1,
+  "gate": 65.0,
+  "swing": 10.0,
+  "latch": true,
+  "velocitySteps": [100, 90, 80, 70],
+  "velocityPresetID": "classicCycle01",
+  "patternLength": 12,
+  "continuous": true
+}

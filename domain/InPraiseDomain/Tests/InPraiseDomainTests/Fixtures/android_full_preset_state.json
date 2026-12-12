@@ -1,0 +1,117 @@
+{
+  "id": "android-v141-state-1",
+  "name": "Worship Lead",
+  "snapshot": {
+    "soloSlots": [0],
+    "slots": [
+      {
+        "slotID": "slot-0",
+        "mix": {
+          "enabled": true,
+          "muted": false,
+          "volume": 75.0,
+          "gain": 52.0,
+          "pan": -10.0
+        },
+        "tone": {
+          "eq": { "enabled": true, "low": 1.5, "mid": -0.5, "high": 2.0, "cutOff": 18000.0, "highPass": 80.0 },
+          "velocity": {
+            "enabled": true,
+            "profile": "soft1",
+            "usesCalibration": false,
+            "amount": 25.0,
+            "floor": { "input": 10, "output": 20 },
+            "shoulder": { "input": 115, "output": 120 },
+            "calibrationPoints": [],
+            "customCurvePoints": [],
+            "calibration": {
+              "isComplete": true,
+              "softInput": 18,
+              "lightInput": 40,
+              "normalInput": 68,
+              "hardInput": 94,
+              "hardestInput": 118,
+              "anchors": [{ "input": 68, "output": 64 }]
+            }
+          },
+          "channelEQ": {
+            "enabled": true,
+            "highPass": { "enabled": true, "frequency": 90.0, "gain": 0.0, "q": 0.707 },
+            "highPassSlope": "24db",
+            "lowShelf": { "enabled": false, "frequency": 120.0, "gainDb": 0.0, "q": 0.707 },
+            "parametricBands": [{ "enabled": true, "frequency": 2500.0, "gainDb": 2.5, "q": 1.4 }],
+            "highShelf": { "enabled": false, "frequency": 8000.0, "gainDb": 0.0, "q": 0.707 },
+            "lowPass": { "enabled": false, "frequency": 18000.0, "gainDb": 0.0, "q": 0.707 },
+            "lowPassSlope": 12,
+            "outputGain": 0.0
+          },
+          "additionalChannelEQs": [],
+          "compressor": { "enabled": false, "threshold": -18.0, "ratio": 3.0, "mix": 100.0, "inputGain": 0.0, "outputGain": 0.0 },
+          "vintageCompress": { "enabled": false, "threshold": -18.0, "ratio": 3.0, "attack": 10.0, "release": 100.0, "knee": 6.0, "makeup": 0.0, "mix": 100.0, "color": 0.0, "autoGain": false },
+          "gain": { "enabled": false, "gainDb": 0.0 },
+          "bitCrusher": { "enabled": false, "drive": 0.0, "clipLevel": 0.0, "clipMode": "fold", "resolution": 16, "downsampling": 1, "mix": 100.0 },
+          "pitchShifter": { "enabled": false, "semitones": 0.0, "cents": 0.0, "mix": 100.0, "stereoLink": "normal", "latencyComp": true },
+          "chorus": { "enabled": true, "rate": 1.2, "depth": 45.0, "dry": 100.0, "wet": 30.0 },
+          "tremolo": { "enabled": false, "note": "eighth", "depth": 50.0, "shape": "sine", "stereo": false, "mix": 100.0 },
+          "pulse": {
+            "enabled": false, "amount": 50.0, "sync": true, "rate": 2.0, "note": "eighth",
+            "phase": 0.0, "spinMode": false, "spin": 0.0, "offset": 0.0, "shape": 0.0,
+            "waveform": "sine", "invert": false, "width": 50.0, "cutoff": 2000.0,
+            "filterType": "lowPass", "filterSlope": 24, "resonance": 0.0,
+            "noise": false, "noiseType": "white", "noiseLevel": 0.0, "noisePitch": 0.0, "noisePan": 0.0
+          },
+          "echoDelay": { "enabled": true, "note": "dottedEighth", "feedback": 40.0, "color": 50.0, "dry": 100.0, "wet": 35.0 },
+          "reverb": { "enabled": false, "loCut": 120.0, "size": 50.0, "reflectivity": 50.0, "dry": 100.0, "wet": 25.0 },
+          "bigReverb": {
+            "enabled": true, "style": "Shimmer", "decay": 6.5, "preDelay": 25.0,
+            "tone": 55.0, "diffusion": 80.0, "lowEnd": 50.0, "loCut": 140.0,
+            "dry": 100.0, "wet": 45.0, "shimmerAmount": 30.0, "shimmerRegeneration": 20.0
+          },
+          "shimmerVerb": { "enabled": false, "preDelay": 20.0, "loCut": 120.0, "shimmer": 50.0, "dry": 100.0, "wet": 35.0 },
+          "ambientVerb": { "enabled": false, "style": "Cathedral", "decay": 6.0, "size": 75.0, "preDelay": 20.0, "modulation": 25.0, "diffusion": 80.0, "tone": 50.0, "loCut": 120.0, "dry": 100.0, "wet": 40.0 }
+        },
+        "arpeggiator": {
+          "enabled": true,
+          "direction": "upDown",
+          "rate": "sixteenth",
+          "octaves": 2,
+          "variation": 2,
+          "gate": 78.0,
+          "swing": 12.0,
+          "latch": true,
+          "velocitySteps": [100, 80, 90, 75, 100, 80, 90, 75],
+          "velocityPresetID": "classicCycle01",
+          "patternLength": 8,
+          "continuous": true
+        },
+        "chordTrigger": {
+          "enabled": true,
+          "mode": "multi",
+          "triggerLow": 36,
+          "triggerHigh": 59,
+          "selectedTrigger": 48,
+          "chordTranspose": 2,
+          "singleIntervals": [0, 4, 7],
+          "assignments": { "48": [60, 64, 67] },
+          "assignmentOrder": [48],
+          "playUnmappedNotes": false
+        },
+        "midiTransposer": { "enabled": true },
+        "transpose": 12,
+        "engineType": "sampler"
+      }
+    ],
+    "buses": [
+      {
+        "id": "bus-0",
+        "mix": { "enabled": true, "volume": 95.0, "pan": 0.0, "solo": false, "gain": 50.0 },
+        "tone": {},
+        "midi": {
+          "transpose": -12,
+          "midiTransposer": { "enabled": false }
+        }
+      }
+    ],
+    "modWheel": 84
+  }
+}

@@ -1,0 +1,32 @@
+name: Domain Swift Tests
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'domain/InPraiseDomain/**'
+      - '.github/workflows/domain-swift-tests.yml'
+  pull_request:
+    branches: [ main, develop, 'codex/**' ]
+    paths:
+      - 'domain/InPraiseDomain/**'
+      - '.github/workflows/domain-swift-tests.yml'
+
+jobs:
+  swift-domain-tests-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run RT-Safety and Domain Boundary Static Checks
+        working-directory: domain/InPraiseDomain
+        run: python3 scripts/check_rt_safety.py
+      - name: Build and Test InPraiseDomain and InPraisePlatformAdapters
+        working-directory: domain/InPraiseDomain
+        run: swift test --verbose
+      - name: Compile Check for iPadOS / iOS Simulator SDK
+        working-directory: domain/InPraiseDomain
+        run: xcodebuild -scheme InPraiseDomain-Package -destination 'generic/platform=iOS Simulator' build

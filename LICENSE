@@ -1,0 +1,29 @@
+PROPRIETARY LICENSE — ALL RIGHTS RESERVED
+
+Copyright (c) 2026 Worship-Engine Contributors. All rights reserved.
+
+This repository contains proprietary source code, tests, build scripts, and
+documentation for the Worship-Engine project.
+
+PROPRIETARY RESTRICTIONS:
+Except as expressly required by the GitHub Terms of Service below, NO LICENSE OR
+PERMISSION IS GRANTED to use, copy, modify, merge, publish, distribute,
+sublicense, sell, or commercially exploit any proprietary files in this
+repository, in whole or in part, without prior written permission from the
+copyright holder.
+
+GITHUB PLATFORM HOSTING NOTICE:
+When this repository is hosted publicly on GitHub, GitHub's Terms of Service
+grant other GitHub users platform-level permission to view the repository and
+fork it through GitHub's built-in functionality. Those platform-level rights
+apply strictly within GitHub's Terms of Service and do not grant any broader
+license for independent reuse, modification, redistribution, or commercial
+exploitation of the proprietary code.
+
+THIRD-PARTY COMPONENTS:
+Third-party libraries and components referenced or used by this project remain
+governed by their own respective licenses (see the root `NOTICE` file and
+component license files such as `audio-core/licenses/tinysoundfont/LICENSE`).
+Nothing in this proprietary notice overrides or restricts rights granted under
+any applicable third-party open-source license, nor does the project owner
+claim copyright ownership of third-party components.

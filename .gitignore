@@ -1,0 +1,19 @@
+# Local secrets and environment files
+.env
+.env.*
+
+# Local AI / editor / tool state
+.aider*
+
+# Build outputs and CMake / SwiftPM artifacts
+build/
+.swiftpm/
+*.xcuserstate
+xcuserdata/
+
+# Local reverse-engineering / Ghidra workspace
+analysis/ghidra-project/
+
+# OS metadata
+.DS_Store
+Thumbs.db
