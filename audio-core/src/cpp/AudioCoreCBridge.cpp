@@ -191,6 +191,10 @@ void copyMetricsToC(const inpraise::core::CoreMetricsSnapshot& snap, WKAudioEngi
     out.releaseReserveOverflows = snap.releaseReserveOverflows;
     out.panicRecoveryCount = snap.panicRecoveryCount;
     out.activeNoteCount = snap.activeNoteCount;
+    out.appliedPatchEpoch = snap.appliedPatchEpoch;
+    out.droppedPatchUpdates = snap.droppedPatchUpdates;
+    out.droppedFadeUpdates = snap.droppedFadeUpdates;
+    out.coalescedFadeUpdates = snap.coalescedFadeUpdates;
 }
 } // namespace
 
@@ -213,6 +217,61 @@ bool wk_core_try_get_metrics(const WKAudioCore* core, WKAudioEngineMetrics* outM
     }
     copyMetricsToC(snap, *outMetrics);
     return true;
+}
+
+bool wk_core_enqueue_patch_update(WKAudioCore* core, const WKAudioPatchUpdate* update, bool isFadeFrame) {
+    if (core == nullptr || update == nullptr) {
+        return false;
+    }
+    return core->impl.enqueuePatchUpdate(*update, isFadeFrame);
+}
+
+bool wk_core_set_channel_mix(WKAudioCore* core, uint8_t slotIndex, const WKAudioChannelMix* mix) {
+    if (core == nullptr || mix == nullptr) {
+        return false;
+    }
+    return core->impl.setChannelMix(slotIndex, *mix);
+}
+
+bool wk_core_set_bus_mix(WKAudioCore* core, uint8_t busIndex, const WKAudioBusMix* mix) {
+    if (core == nullptr || mix == nullptr) {
+        return false;
+    }
+    return core->impl.setBusMix(busIndex, *mix);
+}
+
+bool wk_core_set_solo_slots(WKAudioCore* core, uint16_t soloSlotMask) {
+    if (core == nullptr) {
+        return false;
+    }
+    return core->impl.setSoloSlots(soloSlotMask);
+}
+
+bool wk_core_set_transpose(
+    WKAudioCore* core,
+    int8_t globalTranspose,
+    bool hasGlobalTranspose,
+    const int8_t slotTranspose[WK_AUDIO_MAX_SLOTS],
+    uint16_t slotTransposeMask,
+    const int8_t busTranspose[WK_AUDIO_MAX_BUSES],
+    uint8_t busTransposeMask) {
+    if (core == nullptr) {
+        return false;
+    }
+    return core->impl.setTranspose(
+        globalTranspose,
+        hasGlobalTranspose,
+        slotTranspose,
+        slotTransposeMask,
+        busTranspose,
+        busTransposeMask);
+}
+
+bool wk_core_try_get_patch_snapshot(const WKAudioCore* core, WKAudioPatchSnapshot* outSnapshot) {
+    if (core == nullptr || outSnapshot == nullptr) {
+        return false;
+    }
+    return core->impl.tryGetPatchSnapshot(*outSnapshot);
 }
 
 } // extern "C"

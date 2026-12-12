@@ -22,9 +22,22 @@ bool AudioFormatContract::isValid() const noexcept {
     return true;
 }
 
-AudioCore::AudioCore(const AudioFormatContract& format) noexcept {
+AudioCore::AudioCore(const AudioFormatContract& format) noexcept
+    : patchStorage_(new (std::nothrow) PatchStorage{}) {
     if (format.isValid()) {
         format_ = format;
+    }
+    if (patchStorage_) {
+        patchStorage_->rtPatchState.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+        patchStorage_->rtPatchState.masterVolume = 100.0;
+        for (uint32_t i = 0U; i < WK_AUDIO_MAX_SLOTS; ++i) {
+            patchStorage_->rtPatchState.slots[i].engineType = WK_ENGINE_EMPTY;
+        }
+        patchStorage_->snapshotSlots = {
+            patchStorage_->rtPatchState,
+            patchStorage_->rtPatchState,
+            patchStorage_->rtPatchState
+        };
     }
 }
 
@@ -72,6 +85,11 @@ bool AudioCore::areAllRtAtomicsLockFree() const noexcept {
            sessionGeneration_.is_lock_free() &&
            sessionActive_.is_lock_free() &&
            activeCallbacks_.is_lock_free() &&
+           fadeSharedSlot_.is_lock_free() &&
+           snapshotSharedSlot_.is_lock_free() &&
+           droppedPatchUpdates_.is_lock_free() &&
+           droppedFadeUpdates_.is_lock_free() &&
+           coalescedFadeUpdates_.is_lock_free() &&
            seq_.is_lock_free() &&
            metricSampleRate_.is_lock_free() &&
            metricChannelCount_.is_lock_free() &&
@@ -99,7 +117,11 @@ bool AudioCore::areAllRtAtomicsLockFree() const noexcept {
            metricDroppedTraceEvents_.is_lock_free() &&
            metricReleaseReserveOverflows_.is_lock_free() &&
            metricPanicRecoveryCount_.is_lock_free() &&
-           metricActiveNoteCount_.is_lock_free();
+           metricActiveNoteCount_.is_lock_free() &&
+           metricAppliedPatchEpoch_.is_lock_free() &&
+           metricDroppedPatchUpdates_.is_lock_free() &&
+           metricDroppedFadeUpdates_.is_lock_free() &&
+           metricCoalescedFadeUpdates_.is_lock_free();
 }
 
 bool AudioCore::prepare(const AudioFormatContract& format) noexcept {
@@ -120,6 +142,40 @@ bool AudioCore::prepare(const AudioFormatContract& format) noexcept {
     midiRing_.reset();
     arpCommandRing_.reset();
     dispatchedTraceRing_.reset();
+    controlBarrierEpoch_ = 0ULL;
+    overflowFadeBarrierEpoch_ = 0ULL;
+    overflowFadeActive_ = false;
+    fadeWriterSlot_ = 1U;
+    fadeReaderSlot_ = 2U;
+    fadeSharedSlot_.store(0U, std::memory_order_relaxed);
+    hasPendingOverflowFade_ = false;
+    if (patchStorage_) {
+        patchStorage_->discretePatchRing.reset();
+        patchStorage_->fadeRing.reset();
+        patchStorage_->fadeOverflowSlots = {};
+        patchStorage_->rtPatchState = WKAudioPatchSnapshot{};
+        patchStorage_->rtPatchState.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+        patchStorage_->rtPatchState.masterVolume = 100.0;
+        for (uint32_t i = 0U; i < WK_AUDIO_MAX_SLOTS; ++i) {
+            patchStorage_->rtPatchState.slots[i].engineType = WK_ENGINE_EMPTY;
+        }
+        patchStorage_->snapshotSlots = {
+            patchStorage_->rtPatchState,
+            patchStorage_->rtPatchState,
+            patchStorage_->rtPatchState
+        };
+    }
+    snapshotWriterSlot_ = 1U;
+    snapshotReaderSlot_ = 2U;
+    snapshotSharedSlot_.store(0U, std::memory_order_relaxed);
+    appliedPatchEpoch_ = 0ULL;
+    droppedPatchUpdates_.store(0ULL, std::memory_order_relaxed);
+    droppedFadeUpdates_.store(0ULL, std::memory_order_relaxed);
+    coalescedFadeUpdates_.store(0ULL, std::memory_order_relaxed);
+    metricAppliedPatchEpoch_.store(0ULL, std::memory_order_relaxed);
+    metricDroppedPatchUpdates_.store(0ULL, std::memory_order_relaxed);
+    metricDroppedFadeUpdates_.store(0ULL, std::memory_order_relaxed);
+    metricCoalescedFadeUpdates_.store(0ULL, std::memory_order_relaxed);
     transport_.reset(120.0, format.sampleRate);
     arpScheduler_.reset();
     invalidMidiOffsets_ = 0ULL;
@@ -182,7 +238,11 @@ bool AudioCore::enqueueMidi(const MidiWireEvent& ev) noexcept {
     }
     MidiWireEvent stamped = ev;
     stamped.enqueueSeq = nextEnqueueSeq_++;
-    return midiRing_.push(stamped);
+    if (!midiRing_.push(stamped)) {
+        return false;
+    }
+    controlBarrierEpoch_ += 1ULL;
+    return true;
 }
 
 bool AudioCore::enqueueArpCommand(const ArpCommand& cmd) noexcept {
@@ -192,7 +252,278 @@ bool AudioCore::enqueueArpCommand(const ArpCommand& cmd) noexcept {
     }
     ArpCommand stamped = cmd;
     stamped.enqueueSeq = nextEnqueueSeq_++;
-    return arpCommandRing_.push(stamped);
+    if (!arpCommandRing_.push(stamped)) {
+        return false;
+    }
+    controlBarrierEpoch_ += 1ULL;
+    return true;
+}
+
+bool AudioCore::isValidPatchUpdate(const WKAudioPatchUpdate& update) noexcept {
+    if (update.abiVersion != WK_AUDIO_PATCH_ABI_VERSION) {
+        return false;
+    }
+    if ((update.updateFlags & WK_PATCH_FLAG_MASTER) != 0U && !std::isfinite(update.masterVolume)) {
+        return false;
+    }
+    for (uint32_t i = 0U; i < WK_AUDIO_MAX_SLOTS; ++i) {
+        if ((update.slotMask & static_cast<uint16_t>(1U << i)) == 0U) {
+            continue;
+        }
+        const auto& slot = update.slots[i];
+        if (slot.engineType > WK_ENGINE_EMPTY) {
+            return false;
+        }
+        if ((update.updateFlags & WK_PATCH_FLAG_LEVELS) != 0U) {
+            if (!std::isfinite(slot.mix.volume) || !std::isfinite(slot.mix.gain) || !std::isfinite(slot.mix.pan)) {
+                return false;
+            }
+        }
+        if ((update.updateFlags & WK_PATCH_FLAG_EFFECTS) != 0U) {
+            if (slot.tone.additionalChannelEQCount > WK_AUDIO_MAX_EXTRA_EQS ||
+                slot.tone.channelEQ.parametricBandCount > WK_AUDIO_MAX_EQ_BANDS) {
+                return false;
+            }
+        }
+    }
+    for (uint32_t i = 0U; i < WK_AUDIO_MAX_BUSES; ++i) {
+        if ((update.busMask & static_cast<uint8_t>(1U << i)) == 0U) {
+            continue;
+        }
+        const auto& bus = update.buses[i];
+        if ((update.updateFlags & WK_PATCH_FLAG_LEVELS) != 0U) {
+            if (!std::isfinite(bus.mix.volume) || !std::isfinite(bus.mix.gain) || !std::isfinite(bus.mix.pan)) {
+                return false;
+            }
+        }
+        if ((update.updateFlags & WK_PATCH_FLAG_EFFECTS) != 0U) {
+            if (bus.tone.additionalChannelEQCount > WK_AUDIO_MAX_EXTRA_EQS ||
+                bus.tone.channelEQ.parametricBandCount > WK_AUDIO_MAX_EQ_BANDS) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool AudioCore::enqueuePatchUpdate(const WKAudioPatchUpdate& update, bool isFadeFrame) noexcept {
+    if (!patchStorage_ || !isValidPatchUpdate(update)) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (!isFadeFrame) {
+        PatchCommand cmd{};
+        cmd.enqueueSeq = nextEnqueueSeq_++;
+        cmd.update = update;
+        if (!patchStorage_->discretePatchRing.push(cmd)) {
+            droppedPatchUpdates_.fetch_add(1ULL, std::memory_order_relaxed);
+            return false;
+        }
+        controlBarrierEpoch_ += 1ULL;
+        return true;
+    }
+
+    if (overflowFadeActive_ && (fadeSharedSlot_.load(std::memory_order_acquire) & 0x80U) == 0U) {
+        overflowFadeActive_ = false;
+    }
+
+    if (!overflowFadeActive_) {
+        PatchCommand cmd{};
+        cmd.enqueueSeq = nextEnqueueSeq_++;
+        cmd.update = update;
+        if (patchStorage_->fadeRing.push(cmd)) {
+            return true;
+        }
+        overflowFadeBarrierEpoch_ = controlBarrierEpoch_;
+        overflowFadeActive_ = true;
+        patchStorage_->fadeOverflowSlots[fadeWriterSlot_] = cmd;
+        fadeWriterSlot_ = fadeSharedSlot_.exchange(
+            static_cast<uint8_t>(fadeWriterSlot_ | 0x80U),
+            std::memory_order_acq_rel) & 0x03U;
+        return true;
+    }
+
+    if (overflowFadeBarrierEpoch_ != controlBarrierEpoch_) {
+        droppedFadeUpdates_.fetch_add(1ULL, std::memory_order_relaxed);
+        return false;
+    }
+
+    PatchCommand cmd{};
+    cmd.enqueueSeq = nextEnqueueSeq_++;
+    cmd.update = update;
+    patchStorage_->fadeOverflowSlots[fadeWriterSlot_] = cmd;
+    fadeWriterSlot_ = fadeSharedSlot_.exchange(
+        static_cast<uint8_t>(fadeWriterSlot_ | 0x80U),
+        std::memory_order_acq_rel) & 0x03U;
+    coalescedFadeUpdates_.fetch_add(1ULL, std::memory_order_relaxed);
+    return true;
+}
+
+bool AudioCore::setChannelMix(uint8_t slotIndex, const WKAudioChannelMix& mix) noexcept {
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS) {
+        return false;
+    }
+    WKAudioPatchUpdate update{};
+    update.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    update.updateFlags = WK_PATCH_FLAG_LEVELS;
+    update.slotMask = static_cast<uint16_t>(1U << slotIndex);
+    update.slots[slotIndex].mix = mix;
+    return enqueuePatchUpdate(update, false);
+}
+
+bool AudioCore::setBusMix(uint8_t busIndex, const WKAudioBusMix& mix) noexcept {
+    if (busIndex >= WK_AUDIO_MAX_BUSES) {
+        return false;
+    }
+    WKAudioPatchUpdate update{};
+    update.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    update.updateFlags = WK_PATCH_FLAG_LEVELS;
+    update.busMask = static_cast<uint8_t>(1U << busIndex);
+    update.buses[busIndex].mix = mix;
+    return enqueuePatchUpdate(update, false);
+}
+
+bool AudioCore::setSoloSlots(uint16_t soloSlotMask) noexcept {
+    WKAudioPatchUpdate update{};
+    update.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    update.updateFlags = WK_PATCH_FLAG_SOLO;
+    update.soloSlotMask = soloSlotMask;
+    return enqueuePatchUpdate(update, false);
+}
+
+bool AudioCore::setTranspose(
+    int8_t globalTranspose,
+    bool hasGlobalTranspose,
+    const int8_t slotTranspose[WK_AUDIO_MAX_SLOTS],
+    uint16_t slotTransposeMask,
+    const int8_t busTranspose[WK_AUDIO_MAX_BUSES],
+    uint8_t busTransposeMask) noexcept {
+    WKAudioPatchUpdate update{};
+    update.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    update.updateFlags = WK_PATCH_FLAG_TRANSPOSE;
+    update.globalTranspose = globalTranspose;
+    update.hasGlobalTranspose = hasGlobalTranspose;
+    update.slotMask = slotTransposeMask;
+    update.busMask = busTransposeMask;
+    if (slotTranspose != nullptr) {
+        for (uint32_t i = 0U; i < WK_AUDIO_MAX_SLOTS; ++i) {
+            if ((slotTransposeMask & static_cast<uint16_t>(1U << i)) != 0U) {
+                update.slots[i].transpose = slotTranspose[i];
+                update.slots[i].hasTranspose = true;
+            }
+        }
+    }
+    if (busTranspose != nullptr) {
+        for (uint32_t i = 0U; i < WK_AUDIO_MAX_BUSES; ++i) {
+            if ((busTransposeMask & static_cast<uint8_t>(1U << i)) != 0U) {
+                update.buses[i].transpose = busTranspose[i];
+                update.buses[i].hasTranspose = true;
+            }
+        }
+    }
+    return enqueuePatchUpdate(update, false);
+}
+
+bool AudioCore::tryGetPatchSnapshot(WKAudioPatchSnapshot& out) const noexcept {
+    if (!patchStorage_) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> lock(snapshotReadMutex_);
+    const uint8_t cur = snapshotSharedSlot_.load(std::memory_order_acquire);
+    if ((cur & 0x80U) != 0U) {
+        const uint8_t prev = snapshotSharedSlot_.exchange(snapshotReaderSlot_, std::memory_order_acq_rel);
+        snapshotReaderSlot_ = prev & 0x03U;
+    }
+    out = patchStorage_->snapshotSlots[snapshotReaderSlot_];
+    return true;
+}
+
+void AudioCore::applyPatchUpdateToRtState(const WKAudioPatchUpdate& update) noexcept {
+    if (!patchStorage_) {
+        return;
+    }
+    auto& rtPatch = patchStorage_->rtPatchState;
+    const uint32_t flags = update.updateFlags;
+    if ((flags & WK_PATCH_FLAG_SOLO) != 0U) {
+        rtPatch.soloSlotMask = update.soloSlotMask;
+    }
+    if ((flags & WK_PATCH_FLAG_MASTER) != 0U) {
+        rtPatch.masterVolume = update.masterVolume;
+    }
+    if ((flags & WK_PATCH_FLAG_TRANSPOSE) != 0U) {
+        rtPatch.hasGlobalTranspose = update.hasGlobalTranspose;
+        rtPatch.globalTranspose = update.globalTranspose;
+    }
+
+    for (uint32_t i = 0U; i < WK_AUDIO_MAX_SLOTS; ++i) {
+        if ((update.slotMask & static_cast<uint16_t>(1U << i)) == 0U) {
+            continue;
+        }
+        const auto& src = update.slots[i];
+        auto& dst = rtPatch.slots[i];
+        dst.engineType = src.engineType;
+        if ((flags & WK_PATCH_FLAG_LEVELS) != 0U) {
+            dst.mix = src.mix;
+        }
+        if ((flags & WK_PATCH_FLAG_EFFECTS) != 0U) {
+            dst.tone = src.tone;
+        }
+        if ((flags & WK_PATCH_FLAG_MIDI) != 0U) {
+            dst.hasArpeggiator = src.hasArpeggiator;
+            dst.arpeggiator = src.arpeggiator;
+            dst.hasMidiTransposer = src.hasMidiTransposer;
+            dst.midiTransposer = src.midiTransposer;
+            dst.hasTranspose = src.hasTranspose;
+            dst.transpose = src.transpose;
+        } else if ((flags & WK_PATCH_FLAG_TRANSPOSE) != 0U) {
+            dst.hasTranspose = src.hasTranspose;
+            dst.transpose = src.transpose;
+        }
+    }
+
+    for (uint32_t i = 0U; i < WK_AUDIO_MAX_BUSES; ++i) {
+        if ((update.busMask & static_cast<uint8_t>(1U << i)) == 0U) {
+            continue;
+        }
+        const auto& src = update.buses[i];
+        auto& dst = rtPatch.buses[i];
+        if ((flags & WK_PATCH_FLAG_LEVELS) != 0U) {
+            dst.mix = src.mix;
+        }
+        if ((flags & WK_PATCH_FLAG_EFFECTS) != 0U) {
+            dst.tone = src.tone;
+        }
+        if ((flags & WK_PATCH_FLAG_MIDI) != 0U) {
+            dst.hasArpeggiator = src.hasArpeggiator;
+            dst.arpeggiator = src.arpeggiator;
+            dst.hasMidiTransposer = src.hasMidiTransposer;
+            dst.midiTransposer = src.midiTransposer;
+            dst.hasTranspose = src.hasTranspose;
+            dst.transpose = src.transpose;
+        } else if ((flags & WK_PATCH_FLAG_TRANSPOSE) != 0U) {
+            dst.hasTranspose = src.hasTranspose;
+            dst.transpose = src.transpose;
+        }
+    }
+
+    appliedPatchEpoch_ += 1ULL;
+    rtPatch.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    rtPatch.patchEpoch = appliedPatchEpoch_;
+}
+
+void AudioCore::publishPatchSnapshot() noexcept {
+    if (!patchStorage_) {
+        return;
+    }
+    patchStorage_->snapshotSlots[snapshotWriterSlot_] = patchStorage_->rtPatchState;
+    const uint8_t prev = snapshotSharedSlot_.exchange(
+        static_cast<uint8_t>(snapshotWriterSlot_ | 0x80U),
+        std::memory_order_acq_rel);
+    snapshotWriterSlot_ = prev & 0x03U;
 }
 
 bool AudioCore::publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noexcept {
@@ -358,17 +689,62 @@ void AudioCore::render(
         }
     }
 
-    // 1. Merge-drain arpCommandRing_ and midiRing_ in exact producer enqueueSeq order.
+    // 1. Merge-drain discretePatchRing_, fadeRing_, arpCommandRing_, midiRing_, and fadeOverflowSlots_
+    // in exact producer enqueueSeq order.
+    const uint8_t fadeShared = fadeSharedSlot_.load(std::memory_order_acquire);
+    if ((fadeShared & 0x80U) != 0U && patchStorage_) {
+        fadeReaderSlot_ = fadeSharedSlot_.exchange(fadeReaderSlot_, std::memory_order_acq_rel) & 0x03U;
+        hasPendingOverflowFade_ = true;
+    }
+    bool patchUpdatedThisBlock = false;
     while (true) {
         ArpCommand cmd{};
         MidiWireEvent ev{};
         const bool hasCmd = arpCommandRing_.peek(cmd);
         const bool hasMidi = midiRing_.peek(ev);
-        if (!hasCmd && !hasMidi) {
+        const bool hasDiscrete = patchStorage_ && patchStorage_->discretePatchRing.peek(patchStorage_->scratchDiscretePatch);
+        const bool hasFade = patchStorage_ && patchStorage_->fadeRing.peek(patchStorage_->scratchFadePatch);
+        const bool hasOverflowFade = patchStorage_ && hasPendingOverflowFade_;
+        if (!hasCmd && !hasMidi && !hasDiscrete && !hasFade && !hasOverflowFade) {
             break;
         }
-        const bool takeCmd = hasCmd && (!hasMidi || cmd.enqueueSeq <= ev.enqueueSeq);
-        if (takeCmd) {
+
+        uint64_t minSeq = std::numeric_limits<uint64_t>::max();
+        int source = -1;
+        if (hasDiscrete && patchStorage_->scratchDiscretePatch.enqueueSeq < minSeq) {
+            minSeq = patchStorage_->scratchDiscretePatch.enqueueSeq;
+            source = 0;
+        }
+        if (hasFade && patchStorage_->scratchFadePatch.enqueueSeq < minSeq) {
+            minSeq = patchStorage_->scratchFadePatch.enqueueSeq;
+            source = 1;
+        }
+        if (hasOverflowFade && patchStorage_->fadeOverflowSlots[fadeReaderSlot_].enqueueSeq < minSeq) {
+            minSeq = patchStorage_->fadeOverflowSlots[fadeReaderSlot_].enqueueSeq;
+            source = 2;
+        }
+        if (hasCmd && cmd.enqueueSeq < minSeq) {
+            minSeq = cmd.enqueueSeq;
+            source = 3;
+        }
+        if (hasMidi && ev.enqueueSeq < minSeq) {
+            minSeq = ev.enqueueSeq;
+            source = 4;
+        }
+
+        if (source == 0) {
+            patchStorage_->discretePatchRing.pop(patchStorage_->scratchDiscretePatch);
+            applyPatchUpdateToRtState(patchStorage_->scratchDiscretePatch.update);
+            patchUpdatedThisBlock = true;
+        } else if (source == 1) {
+            patchStorage_->fadeRing.pop(patchStorage_->scratchFadePatch);
+            applyPatchUpdateToRtState(patchStorage_->scratchFadePatch.update);
+            patchUpdatedThisBlock = true;
+        } else if (source == 2) {
+            applyPatchUpdateToRtState(patchStorage_->fadeOverflowSlots[fadeReaderSlot_].update);
+            hasPendingOverflowFade_ = false;
+            patchUpdatedThisBlock = true;
+        } else if (source == 3) {
             arpCommandRing_.pop(cmd);
             if (cmd.type == 9U) { // SET_TRANSPORT_BPM
                 transport_.setBpm(cmd.bpm);
@@ -381,7 +757,7 @@ void AudioCore::render(
                     collector,
                     seqCounter);
             }
-        } else {
+        } else if (source == 4) {
             midiRing_.pop(ev);
             uint32_t clampedOffset = 0U;
             if (frames > 0U) {
@@ -397,7 +773,12 @@ void AudioCore::render(
             AudioThreadArpScheduler::appendTimedEvent(
                 TimedMidiEvent{ev.status, ev.data1, ev.data2, clampedOffset, seqCounter++, collector.currentBarrierEpoch},
                 collector);
+        } else {
+            break;
         }
+    }
+    if (patchUpdatedThisBlock) {
+        publishPatchSnapshot();
     }
 
     // 2. Advance sample-accurate transport for this render quantum.
@@ -537,6 +918,10 @@ void AudioCore::render(
     metricPanicRecoveryCount_.store(panicRecoveryCount_, std::memory_order_relaxed);
     metricActiveNoteCount_.store(activeNoteCount_, std::memory_order_relaxed);
     metricRejectedOversizedRenderRequests_.store(rejectedOversizedRenderRequests_, std::memory_order_relaxed);
+    metricAppliedPatchEpoch_.store(appliedPatchEpoch_, std::memory_order_relaxed);
+    metricDroppedPatchUpdates_.store(droppedPatchUpdates_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    metricDroppedFadeUpdates_.store(droppedFadeUpdates_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    metricCoalescedFadeUpdates_.store(coalescedFadeUpdates_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
     seq_.store(s + 2ULL, std::memory_order_release);
 }
@@ -582,6 +967,10 @@ bool AudioCore::trySnapshot(CoreMetricsSnapshot& out, uint32_t maxAttempts) cons
         candidate.panicRecoveryCount = metricPanicRecoveryCount_.load(std::memory_order_relaxed);
         candidate.activeNoteCount = metricActiveNoteCount_.load(std::memory_order_relaxed);
         candidate.rejectedOversizedRenderRequests = metricRejectedOversizedRenderRequests_.load(std::memory_order_relaxed);
+        candidate.appliedPatchEpoch = metricAppliedPatchEpoch_.load(std::memory_order_relaxed);
+        candidate.droppedPatchUpdates = metricDroppedPatchUpdates_.load(std::memory_order_relaxed);
+        candidate.droppedFadeUpdates = metricDroppedFadeUpdates_.load(std::memory_order_relaxed);
+        candidate.coalescedFadeUpdates = metricCoalescedFadeUpdates_.load(std::memory_order_relaxed);
 
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const uint64_t s2 = seq_.load(std::memory_order_seq_cst);

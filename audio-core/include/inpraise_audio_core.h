@@ -129,7 +129,295 @@ typedef struct WKAudioEngineMetrics {
     uint64_t releaseReserveOverflows;
     uint64_t panicRecoveryCount;
     uint32_t activeNoteCount;
+    uint64_t appliedPatchEpoch;
+    uint64_t droppedPatchUpdates;
+    uint64_t droppedFadeUpdates;
+    uint64_t coalescedFadeUpdates;
 } WKAudioEngineMetrics;
+
+#define WK_AUDIO_PATCH_ABI_VERSION 1U
+#define WK_AUDIO_MAX_SLOTS         16U
+#define WK_AUDIO_MAX_BUSES         8U
+#define WK_AUDIO_MAX_EQ_BANDS      4U
+#define WK_AUDIO_MAX_EXTRA_EQS     3U
+
+typedef enum WKAudioPatchUpdateFlags {
+    WK_PATCH_FLAG_NONE      = 0U,
+    WK_PATCH_FLAG_LEVELS    = 1U << 0,
+    WK_PATCH_FLAG_EFFECTS   = 1U << 1,
+    WK_PATCH_FLAG_MIDI      = 1U << 2,
+    WK_PATCH_FLAG_SOLO      = 1U << 3,
+    WK_PATCH_FLAG_TRANSPOSE = 1U << 4,
+    WK_PATCH_FLAG_MASTER    = 1U << 5
+} WKAudioPatchUpdateFlags;
+
+typedef enum WKAudioChannelEngineType {
+    WK_ENGINE_SF2     = 0U,
+    WK_ENGINE_SAMPLER = 1U,
+    WK_ENGINE_AUV3    = 2U,
+    WK_ENGINE_EMPTY   = 3U
+} WKAudioChannelEngineType;
+
+typedef struct WKAudioChannelMix {
+    bool enabled;
+    bool muted;
+    double volume;
+    double gain;
+    double pan;
+} WKAudioChannelMix;
+
+typedef struct WKAudioBusMix {
+    bool enabled;
+    bool solo;
+    double volume;
+    double gain;
+    double pan;
+} WKAudioBusMix;
+
+typedef struct WKAudioEQParams {
+    bool enabled;
+    double low;
+    double mid;
+    double high;
+    double cutOff;
+    double highPass;
+} WKAudioEQParams;
+
+typedef struct WKAudioEQBandParams {
+    bool enabled;
+    double frequency;
+    double gainDb;
+    double q;
+} WKAudioEQBandParams;
+
+typedef struct WKAudioChannelEQParams {
+    bool enabled;
+    uint8_t highPassSlope;
+    uint8_t lowPassSlope;
+    uint8_t parametricBandCount;
+    WKAudioEQBandParams highPass;
+    WKAudioEQBandParams lowShelf;
+    WKAudioEQBandParams parametricBands[WK_AUDIO_MAX_EQ_BANDS];
+    WKAudioEQBandParams highShelf;
+    WKAudioEQBandParams lowPass;
+    double outputGain;
+} WKAudioChannelEQParams;
+
+typedef struct WKAudioCompressorParams {
+    bool enabled;
+    double threshold;
+    double ratio;
+    double mix;
+    double inputGain;
+    double outputGain;
+} WKAudioCompressorParams;
+
+typedef struct WKAudioVintageCompressParams {
+    bool enabled;
+    bool autoGain;
+    double threshold;
+    double ratio;
+    double attack;
+    double release;
+    double knee;
+    double makeup;
+    double mix;
+    double color;
+} WKAudioVintageCompressParams;
+
+typedef struct WKAudioGainEffectParams {
+    bool enabled;
+    double gainDb;
+} WKAudioGainEffectParams;
+
+typedef struct WKAudioBitCrusherParams {
+    bool enabled;
+    uint8_t clipMode;
+    int32_t resolution;
+    int32_t downsampling;
+    double drive;
+    double clipLevel;
+    double mix;
+} WKAudioBitCrusherParams;
+
+typedef struct WKAudioPitchShifterParams {
+    bool enabled;
+    uint8_t stereoLink;
+    bool latencyComp;
+    double semitones;
+    double cents;
+    double mix;
+} WKAudioPitchShifterParams;
+
+typedef struct WKAudioChorusParams {
+    bool enabled;
+    double rate;
+    double depth;
+    double dry;
+    double wet;
+} WKAudioChorusParams;
+
+typedef struct WKAudioTremoloParams {
+    bool enabled;
+    uint8_t note;
+    uint8_t shape;
+    bool stereo;
+    double depth;
+    double mix;
+} WKAudioTremoloParams;
+
+typedef struct WKAudioPulseParams {
+    bool enabled;
+    bool sync;
+    bool spinMode;
+    bool invert;
+    bool noise;
+    uint8_t note;
+    uint8_t waveform;
+    uint8_t filterType;
+    uint8_t noiseType;
+    int32_t filterSlope;
+    double amount;
+    double rate;
+    double phase;
+    double spin;
+    double offset;
+    double shape;
+    double width;
+    double cutoff;
+    double resonance;
+    double noiseLevel;
+    double noisePitch;
+    double noisePan;
+} WKAudioPulseParams;
+
+typedef struct WKAudioEchoDelayParams {
+    bool enabled;
+    uint8_t note;
+    double feedback;
+    double color;
+    double dry;
+    double wet;
+} WKAudioEchoDelayParams;
+
+typedef struct WKAudioReverbParams {
+    bool enabled;
+    double loCut;
+    double size;
+    double reflectivity;
+    double dry;
+    double wet;
+} WKAudioReverbParams;
+
+typedef struct WKAudioBigReverbParams {
+    bool enabled;
+    uint8_t style;
+    double size;
+    double decay;
+    double preDelay;
+    double tone;
+    double diffusion;
+    double lowEnd;
+    double loCut;
+    double dry;
+    double wet;
+    double shimmerAmount;
+    double shimmerRegeneration;
+} WKAudioBigReverbParams;
+
+typedef struct WKAudioShimmerVerbParams {
+    bool enabled;
+    double preDelay;
+    double loCut;
+    double shimmer;
+    double dry;
+    double wet;
+} WKAudioShimmerVerbParams;
+
+typedef struct WKAudioAmbientVerbParams {
+    bool enabled;
+    uint8_t style;
+    double decay;
+    double size;
+    double preDelay;
+    double modulation;
+    double diffusion;
+    double tone;
+    double loCut;
+    double dry;
+    double wet;
+} WKAudioAmbientVerbParams;
+
+typedef struct WKAudioToneParams {
+    WKAudioEQParams eq;
+    WKAudioChannelEQParams channelEQ;
+    uint8_t additionalChannelEQCount;
+    WKAudioChannelEQParams additionalChannelEQs[WK_AUDIO_MAX_EXTRA_EQS];
+    WKAudioCompressorParams compressor;
+    WKAudioVintageCompressParams vintageCompress;
+    WKAudioGainEffectParams gain;
+    WKAudioBitCrusherParams bitCrusher;
+    WKAudioPitchShifterParams pitchShifter;
+    WKAudioChorusParams chorus;
+    WKAudioTremoloParams tremolo;
+    WKAudioPulseParams pulse;
+    WKAudioEchoDelayParams echoDelay;
+    WKAudioReverbParams reverb;
+    WKAudioBigReverbParams bigReverb;
+    WKAudioShimmerVerbParams shimmerVerb;
+    WKAudioAmbientVerbParams ambientVerb;
+} WKAudioToneParams;
+
+typedef struct WKAudioMidiTransposerParams {
+    bool enabled;
+} WKAudioMidiTransposerParams;
+
+typedef struct WKAudioSlotPatchState {
+    uint8_t engineType;
+    int8_t transpose;
+    bool hasTranspose;
+    bool hasArpeggiator;
+    bool hasMidiTransposer;
+    WKAudioChannelMix mix;
+    WKAudioToneParams tone;
+    WKAudioArpParams arpeggiator;
+    WKAudioMidiTransposerParams midiTransposer;
+} WKAudioSlotPatchState;
+
+typedef struct WKAudioBusPatchState {
+    int8_t transpose;
+    bool hasTranspose;
+    bool hasArpeggiator;
+    bool hasMidiTransposer;
+    WKAudioBusMix mix;
+    WKAudioToneParams tone;
+    WKAudioArpParams arpeggiator;
+    WKAudioMidiTransposerParams midiTransposer;
+} WKAudioBusPatchState;
+
+typedef struct WKAudioPatchUpdate {
+    uint32_t abiVersion;
+    uint32_t updateFlags;
+    uint16_t slotMask;
+    uint8_t busMask;
+    uint16_t soloSlotMask;
+    int8_t globalTranspose;
+    bool hasGlobalTranspose;
+    double masterVolume;
+    WKAudioSlotPatchState slots[WK_AUDIO_MAX_SLOTS];
+    WKAudioBusPatchState buses[WK_AUDIO_MAX_BUSES];
+} WKAudioPatchUpdate;
+
+typedef struct WKAudioPatchSnapshot {
+    uint32_t abiVersion;
+    uint64_t patchEpoch;
+    uint16_t soloSlotMask;
+    int8_t globalTranspose;
+    bool hasGlobalTranspose;
+    double masterVolume;
+    WKAudioSlotPatchState slots[WK_AUDIO_MAX_SLOTS];
+    WKAudioBusPatchState buses[WK_AUDIO_MAX_BUSES];
+} WKAudioPatchSnapshot;
 
 WKAudioCore* wk_core_create(const WKAudioFormat* format);
 /// Shutdown contract: stop host callback delivery and producers first, call
@@ -177,6 +465,21 @@ void wk_core_render(
 void wk_core_reset_metrics(WKAudioCore* core);
 WKAudioEngineMetrics wk_core_get_metrics(const WKAudioCore* core);
 bool wk_core_try_get_metrics(const WKAudioCore* core, WKAudioEngineMetrics* outMetrics, uint32_t maxAttempts);
+
+/// Live-patch control-to-RT submission and wait-free 3-slot snapshot read.
+bool wk_core_enqueue_patch_update(WKAudioCore* core, const WKAudioPatchUpdate* update, bool isFadeFrame);
+bool wk_core_set_channel_mix(WKAudioCore* core, uint8_t slotIndex, const WKAudioChannelMix* mix);
+bool wk_core_set_bus_mix(WKAudioCore* core, uint8_t busIndex, const WKAudioBusMix* mix);
+bool wk_core_set_solo_slots(WKAudioCore* core, uint16_t soloSlotMask);
+bool wk_core_set_transpose(
+    WKAudioCore* core,
+    int8_t globalTranspose,
+    bool hasGlobalTranspose,
+    const int8_t slotTranspose[WK_AUDIO_MAX_SLOTS],
+    uint16_t slotTransposeMask,
+    const int8_t busTranspose[WK_AUDIO_MAX_BUSES],
+    uint8_t busTransposeMask);
+bool wk_core_try_get_patch_snapshot(const WKAudioCore* core, WKAudioPatchSnapshot* outSnapshot);
 
 #ifdef __cplusplus
 }

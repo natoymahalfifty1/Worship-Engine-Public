@@ -5,9 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #define REQUIRE(cond)                                                               \
@@ -1259,6 +1261,307 @@ static void testCrossQueuePanicBarrierAndDuplicateNoteSemantics() {
     wk_core_destroy(core);
 }
 
+static WKAudioPatchUpdate makeValidPatchUpdate(uint32_t flags = WK_PATCH_FLAG_LEVELS, double masterVol = 100.0) {
+    WKAudioPatchUpdate u{};
+    u.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
+    u.updateFlags = flags;
+    u.masterVolume = masterVol;
+    for (uint32_t i = 0; i < WK_AUDIO_MAX_SLOTS; ++i) {
+        u.slots[i].engineType = WK_ENGINE_EMPTY;
+    }
+    return u;
+}
+
+static void testPatchAbiLayoutValidationAndSetters() {
+    static_assert(WK_AUDIO_MAX_SLOTS == 16U, "Must support 16 slots");
+    static_assert(WK_AUDIO_MAX_BUSES == 8U, "Must support 8 buses");
+    static_assert(WK_AUDIO_MAX_EQ_BANDS == 4U, "Must support 4 parametric EQ bands");
+    static_assert(WK_AUDIO_MAX_EXTRA_EQS == 3U, "Must support 3 additional ChannelEQs (4 total)");
+    static_assert(std::is_standard_layout<WKAudioPatchUpdate>::value, "WKAudioPatchUpdate must be standard-layout");
+    static_assert(std::is_trivially_copyable<WKAudioPatchUpdate>::value, "WKAudioPatchUpdate must be trivially copyable");
+    static_assert(std::is_standard_layout<WKAudioPatchSnapshot>::value, "WKAudioPatchSnapshot must be standard-layout");
+    static_assert(std::is_trivially_copyable<WKAudioPatchSnapshot>::value, "WKAudioPatchSnapshot must be trivially copyable");
+
+    WKAudioFormat fmt{48000.0, 2U, 512U};
+    WKAudioCore* core = wk_core_create(&fmt);
+    REQUIRE(core != nullptr);
+    REQUIRE(wk_core_prepare(core, &fmt));
+    REQUIRE(wk_core_atomics_lock_free(core));
+    const uint64_t gen = wk_core_begin_session(core);
+    REQUIRE(gen > 0ULL);
+
+    // Reject invalid ABI version, NaN, out-of-range indices, invalid engineType, and excess EQs
+    WKAudioPatchUpdate badAbi = makeValidPatchUpdate();
+    badAbi.abiVersion = 999U;
+    REQUIRE(!wk_core_enqueue_patch_update(core, &badAbi, false));
+
+    WKAudioPatchUpdate badMaster = makeValidPatchUpdate(WK_PATCH_FLAG_MASTER, std::numeric_limits<double>::quiet_NaN());
+    REQUIRE(!wk_core_enqueue_patch_update(core, &badMaster, false));
+
+    WKAudioPatchUpdate badEqCount = makeValidPatchUpdate(WK_PATCH_FLAG_EFFECTS);
+    badEqCount.slotMask = 1U;
+    badEqCount.slots[0].tone.additionalChannelEQCount = 4U;
+    REQUIRE(!wk_core_enqueue_patch_update(core, &badEqCount, false));
+
+    WKAudioChannelMix badMix{true, false, std::numeric_limits<double>::infinity(), 50.0, 0.0};
+    REQUIRE(!wk_core_set_channel_mix(core, 0U, &badMix));
+
+    WKAudioChannelMix goodMix{true, false, 82.5, 55.0, -0.25};
+    REQUIRE(!wk_core_set_channel_mix(core, 16U, &goodMix));
+    REQUIRE(wk_core_set_channel_mix(core, 3U, &goodMix));
+
+    WKAudioBusMix goodBusMix{true, true, 74.0, 48.0, 0.15};
+    REQUIRE(!wk_core_set_bus_mix(core, 8U, &goodBusMix));
+    REQUIRE(wk_core_set_bus_mix(core, 2U, &goodBusMix));
+
+    REQUIRE(wk_core_set_solo_slots(core, static_cast<uint16_t>((1U << 3) | (1U << 15))));
+
+    int8_t slotT[WK_AUDIO_MAX_SLOTS]{};
+    int8_t busT[WK_AUDIO_MAX_BUSES]{};
+    slotT[3] = -5;
+    busT[2] = 7;
+    REQUIRE(wk_core_set_transpose(core, 2, true, slotT, static_cast<uint16_t>(1U << 3), busT, static_cast<uint8_t>(1U << 2)));
+
+    float left[128]{};
+    float right[128]{};
+    WKAudioRenderBuffer buf{left, right, 128U, 48000.0, 0ULL};
+    REQUIRE(wk_core_enter_callback(core, gen));
+    wk_core_render(core, &buf, 1000ULL, false);
+    wk_core_leave_callback(core);
+
+    const WKAudioEngineMetrics metrics = wk_core_get_metrics(core);
+    REQUIRE(metrics.appliedPatchEpoch == 4ULL);
+
+    WKAudioPatchSnapshot snap{};
+    REQUIRE(wk_core_try_get_patch_snapshot(core, &snap));
+    REQUIRE(snap.abiVersion == WK_AUDIO_PATCH_ABI_VERSION);
+    REQUIRE(snap.patchEpoch == 4ULL);
+    REQUIRE(snap.slots[3].mix.volume == 82.5);
+    REQUIRE(snap.buses[2].mix.volume == 74.0);
+    REQUIRE(snap.soloSlotMask == static_cast<uint16_t>((1U << 3) | (1U << 15)));
+    REQUIRE(snap.hasGlobalTranspose && snap.globalTranspose == 2);
+    REQUIRE(snap.slots[3].hasTranspose && snap.slots[3].transpose == -5);
+    REQUIRE(snap.buses[2].hasTranspose && snap.buses[2].transpose == 7);
+
+    wk_core_begin_stop(core);
+    wk_core_destroy(core);
+}
+
+static void testPatchBarrierOrderingAndFadeCoalescing() {
+    WKAudioFormat fmt{48000.0, 2U, 256U};
+    WKAudioCore* core = wk_core_create(&fmt);
+    REQUIRE(core != nullptr);
+    REQUIRE(wk_core_prepare(core, &fmt));
+    const uint64_t gen = wk_core_begin_session(core);
+
+    // 1. FadeA -> NoteOn -> FadeB -> ARP -> ModWheel -> DiscretePatch -> FadeC
+    WKAudioPatchUpdate fadeA = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fadeA.slotMask = 1U;
+    fadeA.slots[0].engineType = WK_ENGINE_SF2;
+    fadeA.slots[0].mix.volume = 30.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fadeA, true));
+
+    WKAudioMidiEvent noteOn{0x90U, 60U, 100U, 10U};
+    REQUIRE(wk_core_enqueue_midi(core, &noteOn));
+
+    WKAudioPatchUpdate fadeB = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fadeB.slotMask = 1U;
+    fadeB.slots[0].engineType = WK_ENGINE_SF2;
+    fadeB.slots[0].mix.volume = 60.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fadeB, true));
+
+    WKAudioArpCommand arpEnable{};
+    arpEnable.type = WK_ARP_CMD_SET_ENABLED;
+    arpEnable.flag = true;
+    REQUIRE(wk_core_enqueue_arp_command(core, &arpEnable));
+
+    WKAudioMidiEvent modWheel{0xB0U, 1U, 77U, 20U};
+    REQUIRE(wk_core_enqueue_midi(core, &modWheel));
+
+    REQUIRE(wk_core_set_solo_slots(core, 1U));
+
+    WKAudioPatchUpdate fadeC = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fadeC.slotMask = 1U;
+    fadeC.slots[0].engineType = WK_ENGINE_SF2;
+    fadeC.slots[0].mix.volume = 95.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fadeC, true));
+
+    float left[256]{};
+    float right[256]{};
+    WKAudioRenderBuffer buf{left, right, 256U, 48000.0, 0ULL};
+    REQUIRE(wk_core_enter_callback(core, gen));
+    wk_core_render(core, &buf, 1000ULL, false);
+    wk_core_leave_callback(core);
+
+    WKAudioPatchSnapshot snap{};
+    REQUIRE(wk_core_try_get_patch_snapshot(core, &snap));
+    REQUIRE(snap.patchEpoch == 4ULL); // fadeA, fadeB, solo, fadeC all applied
+    REQUIRE(snap.slots[0].mix.volume == 95.0);
+    REQUIRE(snap.soloSlotMask == 1U);
+    REQUIRE(wk_core_get_metrics(core).currentModWheel == 77U);
+
+    wk_core_begin_stop(core);
+    wk_core_destroy(core);
+}
+
+static void testFadeOverflowBarrierGatingAndSameEpochCoalescing() {
+    WKAudioFormat fmt{48000.0, 2U, 256U};
+    WKAudioCore* core = wk_core_create(&fmt);
+    REQUIRE(core != nullptr);
+    REQUIRE(wk_core_prepare(core, &fmt));
+    const uint64_t gen = wk_core_begin_session(core);
+
+    // Case 1: Fill fadeRing_ (16) -> FadeA(overflow) -> NoteOn(barrier) -> FadeB(must be rejected!)
+    for (int i = 0; i < 16; ++i) {
+        WKAudioPatchUpdate u = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+        u.slotMask = 1U;
+        u.slots[0].mix.volume = static_cast<double>(i);
+        REQUIRE(wk_core_enqueue_patch_update(core, &u, true));
+    }
+    WKAudioPatchUpdate fadeA = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fadeA.slotMask = 1U;
+    fadeA.slots[0].mix.volume = 42.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fadeA, true)); // Enters overflow
+
+    WKAudioMidiEvent noteOn{0x90U, 64U, 100U, 0U};
+    REQUIRE(wk_core_enqueue_midi(core, &noteOn)); // Increments controlBarrierEpoch_
+
+    WKAudioPatchUpdate fadeB = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fadeB.slotMask = 1U;
+    fadeB.slots[0].mix.volume = 99.0;
+    REQUIRE(!wk_core_enqueue_patch_update(core, &fadeB, true)); // Must NOT overwrite FadeA across barrier!
+
+    float left[256]{};
+    float right[256]{};
+    WKAudioRenderBuffer buf{left, right, 256U, 48000.0, 0ULL};
+    REQUIRE(wk_core_enter_callback(core, gen));
+    wk_core_render(core, &buf, 1000ULL, false);
+    wk_core_leave_callback(core);
+
+    WKAudioEngineMetrics m = wk_core_get_metrics(core);
+    REQUIRE(m.droppedFadeUpdates == 1ULL);
+    WKAudioPatchSnapshot snap{};
+    REQUIRE(wk_core_try_get_patch_snapshot(core, &snap));
+    REQUIRE(snap.slots[0].mix.volume == 42.0); // FadeA preserved!
+
+    // Case 2: Fill fadeRing_ (16) -> Fade1(overflow) -> Fade2(same epoch -> coalesces latest-wins!)
+    for (int i = 0; i < 16; ++i) {
+        WKAudioPatchUpdate u = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+        u.slotMask = 1U;
+        u.slots[0].mix.volume = static_cast<double>(i);
+        REQUIRE(wk_core_enqueue_patch_update(core, &u, true));
+    }
+    WKAudioPatchUpdate fade1 = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fade1.slotMask = 1U;
+    fade1.slots[0].mix.volume = 55.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fade1, true));
+
+    WKAudioPatchUpdate fade2 = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS);
+    fade2.slotMask = 1U;
+    fade2.slots[0].mix.volume = 88.0;
+    REQUIRE(wk_core_enqueue_patch_update(core, &fade2, true));
+
+    REQUIRE(wk_core_enter_callback(core, gen));
+    wk_core_render(core, &buf, 1000ULL, true);
+    wk_core_leave_callback(core);
+
+    m = wk_core_get_metrics(core);
+    REQUIRE(m.coalescedFadeUpdates == 1ULL);
+    REQUIRE(wk_core_try_get_patch_snapshot(core, &snap));
+    REQUIRE(snap.slots[0].mix.volume == 88.0); // Latest-wins applied!
+
+    wk_core_begin_stop(core);
+    wk_core_destroy(core);
+}
+
+static void testThreeSlotSnapshotOwnershipAndConcurrentStress() {
+    WKAudioFormat fmt{48000.0, 2U, 128U};
+    WKAudioCore* core = wk_core_create(&fmt);
+    REQUIRE(core != nullptr);
+    REQUIRE(wk_core_prepare(core, &fmt));
+    const uint64_t gen = wk_core_begin_session(core);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> maxObservedEpoch{0ULL};
+
+    // Producer + RT render thread
+    std::thread rtThread([&]() {
+        float left[128]{};
+        float right[128]{};
+        for (uint64_t i = 1ULL; i <= 2000ULL; ++i) {
+            WKAudioPatchUpdate u = makeValidPatchUpdate(WK_PATCH_FLAG_LEVELS | WK_PATCH_FLAG_MASTER, static_cast<double>(i));
+            u.slotMask = 1U;
+            u.slots[0].mix.volume = static_cast<double>(i);
+            (void)wk_core_enqueue_patch_update(core, &u, (i % 3ULL) != 0ULL);
+
+            WKAudioRenderBuffer buf{left, right, 128U, 48000.0, i * 128ULL};
+            if (wk_core_enter_callback(core, gen)) {
+                wk_core_render(core, &buf, 1000ULL, false);
+                wk_core_leave_callback(core);
+            }
+        }
+        stop.store(true, std::memory_order_release);
+    });
+
+    auto readerFn = [&]() {
+        uint64_t prevEpoch = 0ULL;
+        while (!stop.load(std::memory_order_acquire)) {
+            WKAudioPatchSnapshot snap{};
+            REQUIRE(wk_core_try_get_patch_snapshot(core, &snap));
+            REQUIRE(snap.abiVersion == WK_AUDIO_PATCH_ABI_VERSION);
+            REQUIRE(snap.patchEpoch >= prevEpoch);
+            if (snap.patchEpoch > 0ULL) {
+                // Verify no torn read between masterVolume and slots[0].mix.volume
+                REQUIRE(snap.masterVolume == snap.slots[0].mix.volume);
+            }
+            prevEpoch = snap.patchEpoch;
+        }
+        uint64_t expected = maxObservedEpoch.load(std::memory_order_relaxed);
+        while (prevEpoch > expected && !maxObservedEpoch.compare_exchange_weak(expected, prevEpoch)) {}
+    };
+
+    std::thread reader1(readerFn);
+    std::thread reader2(readerFn);
+    rtThread.join();
+    reader1.join();
+    reader2.join();
+
+    WKAudioPatchSnapshot finalSnap{};
+    REQUIRE(wk_core_try_get_patch_snapshot(core, &finalSnap));
+    REQUIRE(finalSnap.patchEpoch > 0ULL);
+    REQUIRE(finalSnap.masterVolume == finalSnap.slots[0].mix.volume);
+
+    wk_core_begin_stop(core);
+    wk_core_destroy(core);
+}
+
+static void testDiscretePatchRingOverflowDeterministic() {
+    WKAudioFormat fmt{48000.0, 2U, 128U};
+    WKAudioCore* core = wk_core_create(&fmt);
+    REQUIRE(core != nullptr);
+    REQUIRE(wk_core_prepare(core, &fmt));
+    const uint64_t gen = wk_core_begin_session(core);
+
+    for (int i = 0; i < 16; ++i) {
+        REQUIRE(wk_core_set_solo_slots(core, static_cast<uint16_t>(i)));
+    }
+    REQUIRE(!wk_core_set_solo_slots(core, 0xFFFFU));
+
+    float left[128]{};
+    float right[128]{};
+    WKAudioRenderBuffer buf{left, right, 128U, 48000.0, 0ULL};
+    REQUIRE(wk_core_enter_callback(core, gen));
+    wk_core_render(core, &buf, 1000ULL, false);
+    wk_core_leave_callback(core);
+
+    const WKAudioEngineMetrics m = wk_core_get_metrics(core);
+    REQUIRE(m.droppedPatchUpdates == 1ULL);
+    REQUIRE(m.appliedPatchEpoch == 16ULL);
+
+    wk_core_begin_stop(core);
+    wk_core_destroy(core);
+}
+
 int main() {
     testInstrumentBundleOwnershipFactory();
     testRetirementConsumersAreSerialized();
@@ -1278,6 +1581,11 @@ int main() {
     testKotlinXorWowRandomGoldenVectorsAndRandomArpParity();
     testGuaranteedReleaseDeliveryUnderOverflowAndRecovery();
     testCrossQueuePanicBarrierAndDuplicateNoteSemantics();
-    std::printf("All 18 audio_core_tests passed.\n");
+    testPatchAbiLayoutValidationAndSetters();
+    testPatchBarrierOrderingAndFadeCoalescing();
+    testFadeOverflowBarrierGatingAndSameEpochCoalescing();
+    testThreeSlotSnapshotOwnershipAndConcurrentStress();
+    testDiscretePatchRingOverflowDeterministic();
+    std::printf("All 23 audio_core_tests passed.\n");
     return 0;
 }

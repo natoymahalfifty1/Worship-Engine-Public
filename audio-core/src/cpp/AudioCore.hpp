@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inpraise_audio_core.h"
 #include "TransportAndArp.hpp"
 
 #include <array>
@@ -77,6 +78,11 @@ struct MidiWireEvent {
     uint64_t enqueueSeq{0};
 };
 
+struct PatchCommand {
+    uint64_t enqueueSeq{0};
+    WKAudioPatchUpdate update{};
+};
+
 struct CoreMetricsSnapshot {
     double sampleRate{0.0};
     uint32_t channelCount{2};
@@ -106,6 +112,10 @@ struct CoreMetricsSnapshot {
     uint64_t panicRecoveryCount{0};
     uint32_t activeNoteCount{0};
     uint64_t rejectedOversizedRenderRequests{0};
+    uint64_t appliedPatchEpoch{0};
+    uint64_t droppedPatchUpdates{0};
+    uint64_t droppedFadeUpdates{0};
+    uint64_t coalescedFadeUpdates{0};
 };
 
 /// Preallocated, fixed-capacity lock-free SPSC ring buffer (power-of-two capacity).
@@ -196,6 +206,18 @@ public:
 
     bool enqueueMidi(const MidiWireEvent& ev) noexcept;
     bool enqueueArpCommand(const ArpCommand& cmd) noexcept;
+    bool enqueuePatchUpdate(const WKAudioPatchUpdate& update, bool isFadeFrame) noexcept;
+    bool setChannelMix(uint8_t slotIndex, const WKAudioChannelMix& mix) noexcept;
+    bool setBusMix(uint8_t busIndex, const WKAudioBusMix& mix) noexcept;
+    bool setSoloSlots(uint16_t soloSlotMask) noexcept;
+    bool setTranspose(
+        int8_t globalTranspose,
+        bool hasGlobalTranspose,
+        const int8_t slotTranspose[WK_AUDIO_MAX_SLOTS],
+        uint16_t slotTransposeMask,
+        const int8_t busTranspose[WK_AUDIO_MAX_BUSES],
+        uint8_t busTransposeMask) noexcept;
+    bool tryGetPatchSnapshot(WKAudioPatchSnapshot& out) const noexcept;
     /// Control/worker producer; concurrent producers are serialized internally.
     /// Transfers ownership to the bounded control-to-audio queue on success.
     bool publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noexcept;
@@ -235,6 +257,9 @@ public:
 private:
     static constexpr uint32_t kInstrumentQueueCapacity = 4U;
     void applyInstrumentPublicationAtBlockBoundary() noexcept;
+    void applyPatchUpdateToRtState(const WKAudioPatchUpdate& update) noexcept;
+    void publishPatchSnapshot() noexcept;
+    static bool isValidPatchUpdate(const WKAudioPatchUpdate& update) noexcept;
 
     struct RenderWorkspace {
         std::array<TimedMidiEvent, kNormalEventCapacity> normalEvents{};
@@ -249,6 +274,37 @@ private:
     std::mutex retirementConsumerMutex_{};
     SpscMidiRing<1024> midiRing_{};
     SpscRing<ArpCommand, 512> arpCommandRing_{};
+    // Preallocated patch/fade/snapshot storage (constructor-owned, zero RT allocations).
+    struct PatchStorage {
+        SpscRing<PatchCommand, 16> discretePatchRing{};
+        SpscRing<PatchCommand, 16> fadeRing{};
+        std::array<PatchCommand, 3> fadeOverflowSlots{};
+        WKAudioPatchSnapshot rtPatchState{};
+        PatchCommand scratchDiscretePatch{};
+        PatchCommand scratchFadePatch{};
+        std::array<WKAudioPatchSnapshot, 3> snapshotSlots{};
+    };
+    std::unique_ptr<PatchStorage> patchStorage_{};
+
+    // Barrier-epoch-gated fade overflow (producerMutex_ write, RT-only adopt).
+    uint64_t controlBarrierEpoch_{0};
+    uint64_t overflowFadeBarrierEpoch_{0};
+    bool overflowFadeActive_{false};
+    uint8_t fadeWriterSlot_{1U};
+    uint8_t fadeReaderSlot_{2U};
+    std::atomic<uint8_t> fadeSharedSlot_{0U};
+    bool hasPendingOverflowFade_{false};
+    uint64_t appliedPatchEpoch_{0};
+
+    // 3-slot single-atomic-exchange snapshot ownership (wait-free RT writer, control-serialized reader).
+    mutable std::mutex snapshotReadMutex_{};
+    uint8_t snapshotWriterSlot_{1U};
+    mutable uint8_t snapshotReaderSlot_{2U};
+    mutable std::atomic<uint8_t> snapshotSharedSlot_{0U};
+
+    std::atomic<uint64_t> droppedPatchUpdates_{0};
+    std::atomic<uint64_t> droppedFadeUpdates_{0};
+    std::atomic<uint64_t> coalescedFadeUpdates_{0};
     // Runtime SPSC owner is render/audio; shutdown may drain only after callback
     // quiescence. Control producer callers are serialized by producerMutex_.
     SpscRing<InstrumentBundle*, kInstrumentQueueCapacity> instrumentPublicationRing_{};
@@ -314,6 +370,10 @@ private:
     std::atomic<uint64_t> metricPanicRecoveryCount_{0};
     std::atomic<uint32_t> metricActiveNoteCount_{0};
     std::atomic<uint64_t> metricRejectedOversizedRenderRequests_{0};
+    std::atomic<uint64_t> metricAppliedPatchEpoch_{0};
+    std::atomic<uint64_t> metricDroppedPatchUpdates_{0};
+    std::atomic<uint64_t> metricDroppedFadeUpdates_{0};
+    std::atomic<uint64_t> metricCoalescedFadeUpdates_{0};
 };
 
 } // namespace inpraise::core
