@@ -56,14 +56,96 @@ struct SwiftConsumerSmoke {
         }
         wk_core_leave_callback(core)
 
-        let metrics = wk_core_get_metrics(core)
-        wk_core_begin_stop(core)
-
-        guard metrics.callbackCount == 1, metrics.currentModWheel == 96, metrics.lastFrameCount == 256 else {
-            fputs("FAIL: unexpected metrics from InPraiseCore\n", stderr)
+        var channelMix = WKAudioChannelMix(enabled: true, muted: false, volume: 0.75, gain: 1.0, pan: -0.25)
+        var busMix = WKAudioBusMix(enabled: true, solo: false, volume: 0.85, gain: 1.0, pan: 0.1)
+        guard wk_core_set_channel_mix(core, 0, &channelMix),
+              wk_core_set_bus_mix(core, 0, &busMix),
+              wk_core_set_solo_slots(core, 0b0000_0000_0000_0001) else {
+            fputs("FAIL: live-patch mix/solo C ABI calls failed\n", stderr)
             exit(1)
         }
 
-        print("SwiftConsumerSmoke PASSED (callbacks=\(metrics.callbackCount), modWheel=\(metrics.currentModWheel))")
+        let slotTransposes = [Int8](repeating: 0, count: Int(WK_AUDIO_MAX_SLOTS))
+        let busTransposes = [Int8](repeating: 0, count: Int(WK_AUDIO_MAX_BUSES))
+        let transposeOk = slotTransposes.withUnsafeBufferPointer { slotPtr in
+            busTransposes.withUnsafeBufferPointer { busPtr in
+                wk_core_set_transpose(core, 2, true, slotPtr.baseAddress, 0, busPtr.baseAddress, 0)
+            }
+        }
+        guard transposeOk else {
+            fputs("FAIL: wk_core_set_transpose failed\n", stderr)
+            exit(1)
+        }
+
+        let patchUpdatePtr = UnsafeMutablePointer<WKAudioPatchUpdate>.allocate(capacity: 1)
+        defer { patchUpdatePtr.deallocate() }
+        UnsafeMutableRawPointer(patchUpdatePtr).initializeMemory(
+            as: UInt8.self,
+            repeating: 0,
+            count: MemoryLayout<WKAudioPatchUpdate>.stride
+        )
+        patchUpdatePtr.pointee.abiVersion = WK_AUDIO_PATCH_ABI_VERSION
+        patchUpdatePtr.pointee.updateFlags = UInt32(
+            WK_PATCH_FLAG_MASTER.rawValue | WK_PATCH_FLAG_EFFECTS.rawValue | WK_PATCH_FLAG_MIDI.rawValue
+        )
+        patchUpdatePtr.pointee.masterVolume = 0.9
+        patchUpdatePtr.pointee.slotMask = 1
+        patchUpdatePtr.pointee.slots.0.engineType = UInt8(WK_ENGINE_SAMPLER.rawValue)
+        patchUpdatePtr.pointee.slots.0.hasArpeggiator = true
+        patchUpdatePtr.pointee.slots.0.arpeggiator.enabled = true
+        patchUpdatePtr.pointee.slots.0.arpeggiator.continuous = true
+        patchUpdatePtr.pointee.slots.0.arpeggiator.channel = 3
+        patchUpdatePtr.pointee.slots.0.hasMidiTransposer = true
+        patchUpdatePtr.pointee.slots.0.midiTransposer.enabled = true
+        patchUpdatePtr.pointee.slots.0.tone.bigReverb.enabled = true
+        patchUpdatePtr.pointee.slots.0.tone.bigReverb.style = 1
+        patchUpdatePtr.pointee.slots.0.tone.reverb.wet = 42.5
+        guard wk_core_enqueue_patch_update(core, patchUpdatePtr, false) else {
+            fputs("FAIL: wk_core_enqueue_patch_update failed\n", stderr)
+            exit(1)
+        }
+
+        guard wk_core_enter_callback(core, generation) else {
+            fputs("FAIL: wk_core_enter_callback (patch render) failed\n", stderr)
+            exit(1)
+        }
+        wk_core_render(core, &renderBuf, 200_000, false)
+        wk_core_leave_callback(core)
+
+        let snapshotPtr = UnsafeMutablePointer<WKAudioPatchSnapshot>.allocate(capacity: 1)
+        defer { snapshotPtr.deallocate() }
+        UnsafeMutableRawPointer(snapshotPtr).initializeMemory(
+            as: UInt8.self,
+            repeating: 0,
+            count: MemoryLayout<WKAudioPatchSnapshot>.stride
+        )
+        guard wk_core_try_get_patch_snapshot(core, snapshotPtr) else {
+            fputs("FAIL: wk_core_try_get_patch_snapshot failed\n", stderr)
+            exit(1)
+        }
+
+        let metrics = wk_core_get_metrics(core)
+        wk_core_begin_stop(core)
+
+        guard metrics.callbackCount == 2,
+              metrics.currentModWheel == 96,
+              metrics.lastFrameCount == 256,
+              metrics.appliedPatchEpoch > 0,
+              snapshotPtr.pointee.patchEpoch == metrics.appliedPatchEpoch,
+              snapshotPtr.pointee.soloSlotMask == 1,
+              snapshotPtr.pointee.globalTranspose == 2,
+              snapshotPtr.pointee.masterVolume == 0.9,
+              snapshotPtr.pointee.slots.0.hasArpeggiator,
+              snapshotPtr.pointee.slots.0.arpeggiator.continuous,
+              snapshotPtr.pointee.slots.0.arpeggiator.channel == 3,
+              snapshotPtr.pointee.slots.0.hasMidiTransposer,
+              snapshotPtr.pointee.slots.0.midiTransposer.enabled,
+              snapshotPtr.pointee.slots.0.tone.bigReverb.style == 1,
+              snapshotPtr.pointee.slots.0.tone.reverb.wet == 42.5 else {
+            fputs("FAIL: unexpected metrics or patch snapshot from InPraiseCore\n", stderr)
+            exit(1)
+        }
+
+        print("SwiftConsumerSmoke PASSED (callbacks=\(metrics.callbackCount), modWheel=\(metrics.currentModWheel), patchEpoch=\(metrics.appliedPatchEpoch))")
     }
 }

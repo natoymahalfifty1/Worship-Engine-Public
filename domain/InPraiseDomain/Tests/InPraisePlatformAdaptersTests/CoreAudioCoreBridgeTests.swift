@@ -19,6 +19,14 @@ private final class FakeAudioCoreBox {
     var destroyedRenderViolations = 0
     var enteredGenerations: [UInt64] = []
     var onRenderEntered: (() -> Void)?
+    var patchUpdates: [(patch: LivePatchState, flags: PatchUpdateFlags, isFadeFrame: Bool)] = []
+    var channelMixUpdates: [(slotIndex: UInt8, mix: ChannelMix)] = []
+    var busMixUpdates: [(busIndex: UInt8, mix: BusMix)] = []
+    var soloMaskUpdates: [UInt16] = []
+    var transposeUpdates: [(globalTranspose: Int8, hasGlobalTranspose: Bool, slotTranspose: [Int8], slotMask: UInt16, busTranspose: [Int8], busMask: UInt8)] = []
+    var pendingPatchCommands = 0
+    var rejectPatchEnqueue = false
+    var currentSnapshotPatch = LivePatchState()
     private var inEnqueue = false
     let lock = NSLock()
 
@@ -193,6 +201,10 @@ private final class FakeAudioCoreCABI: AudioCoreCABIProviding {
         }
         b.midiRing.removeAll()
         b.metrics.queuedMidiEvents = 0
+        if b.pendingPatchCommands > 0 {
+            b.metrics.appliedPatchEpoch += UInt64(b.pendingPatchCommands)
+            b.pendingPatchCommands = 0
+        }
         b.metrics.sampleRate = buffer.sampleRate
         b.metrics.channelCount = b.format.channelCount
         b.metrics.lastFrameCount = buffer.frameCount
@@ -201,6 +213,114 @@ private final class FakeAudioCoreCABI: AudioCoreCABIProviding {
         b.metrics.lastRenderNs = renderDurationNs
         b.metrics.maxRenderNs = max(b.metrics.maxRenderNs, renderDurationNs)
         b.lastSampleTime = buffer.sampleTime
+    }
+
+    func enqueuePatchUpdate(_ handle: AudioCoreOpaqueHandle, patch: LivePatchState, flags: PatchUpdateFlags, isFadeFrame: Bool) -> Bool {
+        guard let b = box(for: handle) else { return false }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        if b.rejectPatchEnqueue {
+            if isFadeFrame {
+                b.metrics.droppedFadeUpdates += 1
+            } else {
+                b.metrics.droppedPatchUpdates += 1
+            }
+            return false
+        }
+        b.patchUpdates.append((patch: patch, flags: flags, isFadeFrame: isFadeFrame))
+        b.currentSnapshotPatch = patch
+        b.pendingPatchCommands += 1
+        return true
+    }
+
+    func setChannelMix(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8, mix: ChannelMix) -> Bool {
+        guard let b = box(for: handle) else { return false }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        guard !b.rejectPatchEnqueue, Int(slotIndex) < LivePatchState.maxSlots else {
+            b.metrics.droppedPatchUpdates += 1
+            return false
+        }
+        b.channelMixUpdates.append((slotIndex: slotIndex, mix: mix))
+        b.currentSnapshotPatch.slots[Int(slotIndex)].mix = mix
+        b.pendingPatchCommands += 1
+        return true
+    }
+
+    func setBusMix(_ handle: AudioCoreOpaqueHandle, busIndex: UInt8, mix: BusMix) -> Bool {
+        guard let b = box(for: handle) else { return false }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        guard !b.rejectPatchEnqueue, Int(busIndex) < LivePatchState.maxBuses else {
+            b.metrics.droppedPatchUpdates += 1
+            return false
+        }
+        b.busMixUpdates.append((busIndex: busIndex, mix: mix))
+        b.currentSnapshotPatch.buses[Int(busIndex)].mix = mix
+        b.pendingPatchCommands += 1
+        return true
+    }
+
+    func setSoloSlots(_ handle: AudioCoreOpaqueHandle, soloSlotMask: UInt16) -> Bool {
+        guard let b = box(for: handle) else { return false }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        guard !b.rejectPatchEnqueue else {
+            b.metrics.droppedPatchUpdates += 1
+            return false
+        }
+        b.soloMaskUpdates.append(soloSlotMask)
+        var solo = Set<Int>()
+        for i in 0..<LivePatchState.maxSlots where (soloSlotMask & (UInt16(1) << i)) != 0 {
+            solo.insert(i)
+        }
+        b.currentSnapshotPatch.soloSlots = solo
+        b.pendingPatchCommands += 1
+        return true
+    }
+
+    func setTranspose(
+        _ handle: AudioCoreOpaqueHandle,
+        globalTranspose: Int8,
+        hasGlobalTranspose: Bool,
+        slotTranspose: [Int8],
+        slotMask: UInt16,
+        busTranspose: [Int8],
+        busMask: UInt8
+    ) -> Bool {
+        guard let b = box(for: handle) else { return false }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        guard !b.rejectPatchEnqueue else {
+            b.metrics.droppedPatchUpdates += 1
+            return false
+        }
+        b.transposeUpdates.append((
+            globalTranspose: globalTranspose,
+            hasGlobalTranspose: hasGlobalTranspose,
+            slotTranspose: slotTranspose,
+            slotMask: slotMask,
+            busTranspose: busTranspose,
+            busMask: busMask
+        ))
+        if hasGlobalTranspose {
+            b.currentSnapshotPatch.globalTranspose = Int(globalTranspose)
+        }
+        for i in 0..<min(slotTranspose.count, LivePatchState.maxSlots) where (slotMask & (UInt16(1) << i)) != 0 {
+            b.currentSnapshotPatch.slots[i].transpose = Int(slotTranspose[i])
+        }
+        for i in 0..<min(busTranspose.count, LivePatchState.maxBuses) where (busMask & (UInt8(1) << i)) != 0 {
+            b.currentSnapshotPatch.buses[i].transpose = Int(busTranspose[i])
+        }
+        b.pendingPatchCommands += 1
+        return true
+    }
+
+    func tryGetPatchSnapshot(_ handle: AudioCoreOpaqueHandle) -> (patch: LivePatchState, patchEpoch: UInt64)? {
+        guard let b = box(for: handle) else { return nil }
+        b.lock.lock()
+        defer { b.lock.unlock() }
+        return (patch: b.currentSnapshotPatch, patchEpoch: b.metrics.appliedPatchEpoch)
     }
 
     func resetMetrics(_ handle: AudioCoreOpaqueHandle) {
@@ -536,4 +656,468 @@ final class CoreAudioCoreBridgeTests: XCTestCase {
         _ = adapter
         bridge.teardown()
     }
+
+    func testBridgeValidatesChannelMixBusMixAndPatchRejectingNaNAndInfinity() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let box = try XCTUnwrap(cabi.firstBox())
+
+        let nanChannelMix = ChannelMix(enabled: true, muted: false, volume: .nan, gain: 1.0, pan: 0.0)
+        let infBusMix = BusMix(enabled: true, solo: false, volume: 0.8, gain: .infinity, pan: 0.0)
+
+        XCTAssertEqual(bridge.setChannelMix(slotIndex: 0, mix: nanChannelMix), .rejectedInvalid)
+        XCTAssertEqual(bridge.setChannelMix(slotIndex: LivePatchState.maxSlots, mix: ChannelMix()), .rejectedInvalid)
+        XCTAssertEqual(bridge.setBusMix(busIndex: 0, mix: infBusMix), .rejectedInvalid)
+        XCTAssertEqual(bridge.setBusMix(busIndex: LivePatchState.maxBuses, mix: BusMix()), .rejectedInvalid)
+
+        var badPatch = LivePatchState()
+        badPatch.masterVolume = -.infinity
+        XCTAssertEqual(bridge.submitPatchUpdate(badPatch, flags: .all, isFadeFrame: false), .rejectedInvalid)
+        XCTAssertTrue(box.channelMixUpdates.isEmpty)
+        XCTAssertTrue(box.busMixUpdates.isEmpty)
+        XCTAssertTrue(box.patchUpdates.isEmpty)
+
+        bridge.teardown()
+    }
+
+    func testBridgeRejectsToneParamsAndArpNaNInfinityAndInt32Overflow() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+
+        var nanTonePatch = LivePatchState()
+        nanTonePatch.slots[0].tone.reverb.wet = .nan
+        XCTAssertEqual(bridge.submitPatchUpdate(nanTonePatch, flags: [.audioEffects], isFadeFrame: false), .rejectedInvalid)
+
+        var infEqPatch = LivePatchState()
+        infEqPatch.buses[0].tone.channelEQ.outputGain = .infinity
+        XCTAssertEqual(bridge.submitPatchUpdate(infEqPatch, flags: [.audioEffects], isFadeFrame: false), .rejectedInvalid)
+
+        var badBigReverbStyle = LivePatchState()
+        badBigReverbStyle.slots[0].tone.bigReverb.style = "UnsupportedStyle"
+        XCTAssertEqual(bridge.submitPatchUpdate(badBigReverbStyle, flags: [.audioEffects], isFadeFrame: false), .rejectedInvalid)
+
+        var shimmerPatch = LivePatchState()
+        shimmerPatch.slots[0].tone.bigReverb.style = "Shimmer"
+        var shimmerResult: PatchEnqueueResult?
+        XCTAssertEqual(
+            bridge.submitPatchUpdate(shimmerPatch, flags: [.audioEffects], isFadeFrame: false) { shimmerResult = $0 },
+            .pendingAsync
+        )
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(shimmerResult, .enqueued)
+
+        var nanArpPatch = LivePatchState()
+        nanArpPatch.slots[0].arpeggiator = ArpeggiatorParams(gate: .nan)
+        XCTAssertEqual(bridge.submitPatchUpdate(nanArpPatch, flags: [.midi], isFadeFrame: false), .rejectedInvalid)
+
+        var intOverflowPatch = LivePatchState()
+        intOverflowPatch.slots[0].tone.bitCrusher.resolution = Int(Int32.max) + 1
+        XCTAssertEqual(bridge.submitPatchUpdate(intOverflowPatch, flags: [.audioEffects], isFadeFrame: false), .rejectedInvalid)
+
+        var intBoundaryPatch = LivePatchState()
+        intBoundaryPatch.slots[0].tone.bitCrusher.resolution = Int(Int32.min)
+        intBoundaryPatch.slots[0].tone.pulse.filterSlope = Int(Int32.max)
+        var boundaryResult: PatchEnqueueResult?
+        XCTAssertEqual(
+            bridge.submitPatchUpdate(intBoundaryPatch, flags: [.audioEffects], isFadeFrame: false) { boundaryResult = $0 },
+            .pendingAsync
+        )
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(boundaryResult, .enqueued)
+
+        bridge.teardown()
+    }
+
+    func testBridgeMaps16SlotsAnd8BusesAndHandlesEnqueueFailure() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let box = try XCTUnwrap(cabi.firstBox())
+
+        var patch = LivePatchState()
+        patch.masterVolume = 0.72
+        patch.globalTranspose = -2
+        patch.soloSlots = [0, 15]
+        patch.slots[15].mix.volume = 0.65
+        patch.buses[7].mix.volume = 0.55
+
+        var firstOutcome: PatchEnqueueResult?
+        XCTAssertEqual(
+            bridge.submitPatchUpdate(patch, flags: [.levels, .solo, .master], isFadeFrame: false) { firstOutcome = $0 },
+            .pendingAsync
+        )
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(firstOutcome, .enqueued)
+        XCTAssertEqual(box.patchUpdates.count, 1)
+        XCTAssertEqual(box.patchUpdates[0].patch.slots.count, LivePatchState.maxSlots)
+        XCTAssertEqual(box.patchUpdates[0].patch.buses.count, LivePatchState.maxBuses)
+        XCTAssertEqual(box.patchUpdates[0].flags, [.levels, .solo, .master])
+        XCTAssertFalse(box.patchUpdates[0].isFadeFrame)
+
+        box.lock.lock()
+        box.rejectPatchEnqueue = true
+        box.lock.unlock()
+
+        var secondOutcome: PatchEnqueueResult?
+        XCTAssertEqual(
+            bridge.submitPatchUpdate(patch, flags: .all, isFadeFrame: true) { secondOutcome = $0 },
+            .pendingAsync
+        )
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(secondOutcome, .droppedByCore)
+        XCTAssertEqual(bridge.patchUpdateOverflowDropCount, 1)
+
+        bridge.teardown()
+    }
+
+    func testBridgeSetSoloSlotsAndTransposeForwardingAndSnapshotRead() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let box = try XCTUnwrap(cabi.firstBox())
+
+        var soloOutcome: PatchEnqueueResult?
+        var transposeOutcome: PatchEnqueueResult?
+        XCTAssertEqual(bridge.setSoloSlots([0, 3, 15, 99]), .rejectedInvalid)
+        XCTAssertEqual(bridge.setSoloSlots([0, 3, 15]) { soloOutcome = $0 }, .pendingAsync)
+        XCTAssertEqual(
+            bridge.setTranspose(globalTranspose: 3, slotTransposes: [1: -5], busTransposes: [2: 7]) { transposeOutcome = $0 },
+            .pendingAsync
+        )
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(soloOutcome, .enqueued)
+        XCTAssertEqual(transposeOutcome, .enqueued)
+        XCTAssertEqual(box.soloMaskUpdates.last, (UInt16(1) << 0) | (UInt16(1) << 3) | (UInt16(1) << 15))
+
+        let gen = bridge.beginSession()
+        var leftMut = [Float](repeating: 0, count: 64)
+        var rightMut = [Float](repeating: 0, count: 64)
+        leftMut.withUnsafeMutableBufferPointer { lPtr in
+            rightMut.withUnsafeMutableBufferPointer { rPtr in
+                let buf = AudioCoreRenderBuffer(
+                    left: lPtr.baseAddress,
+                    right: rPtr.baseAddress,
+                    frameCount: 64,
+                    sampleRate: 48_000,
+                    sampleTime: 0
+                )
+                bridge.renderCallback(expectedGeneration: gen)(buf, false)
+            }
+        }
+        bridge.beginStop()
+
+        XCTAssertEqual(bridge.tryReadAppliedPatchEpoch(), 2)
+        let snapshot = try XCTUnwrap(bridge.tryGetPatchSnapshot())
+        XCTAssertEqual(snapshot.patchEpoch, 2)
+        XCTAssertEqual(snapshot.patch.soloSlots, [0, 3, 15])
+        XCTAssertEqual(snapshot.patch.globalTranspose, 3)
+        XCTAssertEqual(snapshot.patch.slots[1].transpose, -5)
+        XCTAssertEqual(snapshot.patch.buses[2].transpose, 7)
+
+        bridge.teardown()
+    }
+
+    func testBridgeTeardownRejectsSubsequentPatchUpdatesAndSnapshotReads() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        bridge.teardown()
+
+        XCTAssertEqual(bridge.submitPatchUpdate(LivePatchState(), flags: .all, isFadeFrame: false), .rejectedTornDown)
+        XCTAssertEqual(bridge.setChannelMix(slotIndex: 0, mix: ChannelMix()), .rejectedTornDown)
+        XCTAssertEqual(bridge.setBusMix(busIndex: 0, mix: BusMix()), .rejectedTornDown)
+        XCTAssertEqual(bridge.setSoloSlots([0]), .rejectedTornDown)
+        XCTAssertEqual(bridge.setTranspose(globalTranspose: 0, slotTransposes: [:], busTransposes: [:]), .rejectedTornDown)
+        XCTAssertNil(bridge.tryReadAppliedPatchEpoch())
+        XCTAssertNil(bridge.tryGetPatchSnapshot())
+    }
+
+    func testBridgeConcurrentTeardownAndSnapshotReadsDoNotCrashOrRace() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let readGroup = DispatchGroup()
+
+        for _ in 0..<4 {
+            readGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                for _ in 0..<200 {
+                    _ = bridge.tryReadAppliedPatchEpoch()
+                    _ = bridge.tryGetPatchSnapshot()
+                }
+                readGroup.leave()
+            }
+        }
+
+        bridge.teardown()
+        readGroup.wait()
+
+        XCTAssertNil(bridge.tryReadAppliedPatchEpoch())
+        XCTAssertNil(bridge.tryGetPatchSnapshot())
+    }
+
+    func testFeatureARuntimeCoordinatorPatchSyncOrderingAndNoFeedbackLoop() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let box = try XCTUnwrap(cabi.firstBox())
+        let session = PresetStateSession(patchState: LivePatchState())
+        let coordinator = try FeatureARuntimeCoordinator(
+            session: session,
+            midiOutput: bridge,
+            patchOutput: bridge
+        )
+
+        XCTAssertEqual(
+            coordinator.updateChannelMix(slotIndex: 0, mix: ChannelMix(enabled: true, muted: false, volume: 0.6, gain: 1.0, pan: -0.1)),
+            .pendingAsync
+        )
+        XCTAssertEqual(
+            coordinator.updateBusMix(busIndex: 1, mix: BusMix(enabled: true, solo: true, volume: 0.7, gain: 1.0, pan: 0.2)),
+            .pendingAsync
+        )
+        XCTAssertEqual(coordinator.updateSoloSlots([0, 2]), .pendingAsync)
+        XCTAssertEqual(coordinator.updateTranspose(globalTranspose: 1, slotTransposes: [0: 4], busTransposes: [1: -3]), .pendingAsync)
+        XCTAssertTrue(session.activeStateDirty)
+
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(coordinator.pendingPatchUpdateCount, 0)
+        XCTAssertEqual(coordinator.confirmedPatchUpdateCount, 4)
+        XCTAssertEqual(coordinator.rejectedPatchUpdateCount, 0)
+
+        let gen = bridge.beginSession()
+        var left = [Float](repeating: 0, count: 64)
+        var right = [Float](repeating: 0, count: 64)
+        left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                let buf = AudioCoreRenderBuffer(
+                    left: lPtr.baseAddress,
+                    right: rPtr.baseAddress,
+                    frameCount: 64,
+                    sampleRate: 48_000,
+                    sampleTime: 0
+                )
+                bridge.renderCallback(expectedGeneration: gen)(buf, false)
+            }
+        }
+        bridge.beginStop()
+
+        // Reconciling applied epoch must not mark state dirty or trigger autosave feedback.
+        session.clearActiveStateDirty()
+        XCTAssertEqual(coordinator.syncAppliedPatchEpoch(), 4)
+        XCTAssertEqual(coordinator.lastObservedPatchEpoch, 4)
+        XCTAssertFalse(session.activeStateDirty)
+
+        // Asynchronous C ABI rejection propagates to coordinator.rejectedPatchUpdateCount.
+        box.lock.lock()
+        box.rejectPatchEnqueue = true
+        box.lock.unlock()
+        var rejectedOutcome: PatchEnqueueResult?
+        XCTAssertEqual(coordinator.updateSoloSlots([1]) { rejectedOutcome = $0 }, .pendingAsync)
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(rejectedOutcome, .droppedByCore)
+        XCTAssertEqual(coordinator.rejectedPatchUpdateCount, 1)
+
+        coordinator.teardown()
+        XCTAssertEqual(coordinator.updateSoloSlots([0]), .rejectedTornDown)
+        bridge.teardown()
+    }
+
+    func testFeatureARuntimeCoordinatorMasterVolumeAndSceneRecallFlags() throws {
+        let cabi = FakeAudioCoreCABI()
+        let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+        let box = try XCTUnwrap(cabi.firstBox())
+
+        let sceneA = PresetState(id: "scene-a", name: "A", snapshot: PresetStateSnapshot())
+        let sceneB = PresetState(id: "scene-b", name: "B", snapshot: PresetStateSnapshot())
+        let payload = PresetStateStorePayload(
+            states: [sceneA, sceneB],
+            activeId: "scene-a",
+            autoSave: false,
+            keepCurrentModWheel: false,
+            options: PresetStateOptions(recallLevels: true, recallAudioEffects: true, recallMidi: true),
+            barTiming: PresetStateBarTiming(),
+            transitionDurationSec: 0.0,
+            transitionCurve: .linear
+        )
+        let store = InMemoryPresetStateStore(initialPayload: payload)
+        let session = PresetStateSession(patchState: LivePatchState())
+        let coordinator = try FeatureARuntimeCoordinator(
+            session: session,
+            store: store,
+            midiOutput: bridge,
+            patchOutput: bridge
+        )
+
+        bridge.flushMidiProducerSync()
+        // restoreIfPresent includes .master
+        XCTAssertTrue(box.patchUpdates.contains { $0.flags.contains(.master) })
+
+        box.lock.lock()
+        box.patchUpdates.removeAll()
+        box.lock.unlock()
+
+        // Scene selection preserves masterVolume (does not include .master)
+        try coordinator.selectScene(id: "scene-b", animated: false)
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(box.patchUpdates.count, 1)
+        XCTAssertFalse(box.patchUpdates[0].flags.contains(.master))
+
+        // Explicit master volume update sends .master
+        XCTAssertEqual(coordinator.updateMasterVolume(0.55), .pendingAsync)
+        bridge.flushMidiProducerSync()
+        XCTAssertEqual(session.patchState?.masterVolume, 0.55)
+        XCTAssertTrue(box.patchUpdates.last?.flags.contains(.master) == true)
+
+        coordinator.teardown()
+        bridge.teardown()
+    }
+
+    func testCoordinatorDispatchCompletionContractCoversAllOutcomesAndRaces() throws {
+        // 1. Synchronous .rejectedInvalid from bridge invokes completion(.droppedByCore) once
+        do {
+            let cabi = FakeAudioCoreCABI()
+            let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+            let session = PresetStateSession(patchState: LivePatchState())
+            let coordinator = try FeatureARuntimeCoordinator(
+                session: session,
+                midiOutput: bridge,
+                patchOutput: bridge
+            )
+
+            var invalidResults: [PatchEnqueueResult] = []
+            let nanMix = ChannelMix(enabled: true, muted: false, volume: .nan, gain: 1.0, pan: 0.0)
+            let invalidStatus = coordinator.updateChannelMix(slotIndex: 0, mix: nanMix) { invalidResults.append($0) }
+            XCTAssertEqual(invalidStatus, .rejectedInvalid)
+            XCTAssertEqual(invalidResults, [.droppedByCore])
+            XCTAssertEqual(coordinator.pendingPatchUpdateCount, 0)
+            XCTAssertEqual(coordinator.rejectedPatchUpdateCount, 1)
+
+            // 2. Synchronous .rejectedTornDown from bridge (while coordinator not yet torn down)
+            bridge.teardown()
+            var bridgeDownResults: [PatchEnqueueResult] = []
+            let bridgeDownStatus = coordinator.updateSoloSlots([0]) { bridgeDownResults.append($0) }
+            XCTAssertEqual(bridgeDownStatus, .rejectedTornDown)
+            XCTAssertEqual(bridgeDownResults, [.cancelledOnTeardown])
+            XCTAssertEqual(coordinator.pendingPatchUpdateCount, 0)
+
+            // 3. Synchronous .rejectedTornDown from coordinator.teardown()
+            coordinator.teardown()
+            var coordDownResults: [PatchEnqueueResult] = []
+            let coordDownStatus = coordinator.updateSoloSlots([0]) { coordDownResults.append($0) }
+            XCTAssertEqual(coordDownStatus, .rejectedTornDown)
+            XCTAssertEqual(coordDownResults, [.cancelledOnTeardown])
+        }
+
+        // 4. .pendingAsync followed by .enqueued and .droppedByCore, and teardown race with pending op
+        do {
+            let cabi = FakeAudioCoreCABI()
+            let bridge = try XCTUnwrap(CoreAudioCoreBridge(cabi: cabi))
+            let box = try XCTUnwrap(cabi.firstBox())
+            let session = PresetStateSession(patchState: LivePatchState())
+            let coordinator = try FeatureARuntimeCoordinator(
+                session: session,
+                midiOutput: bridge,
+                patchOutput: bridge
+            )
+
+            var okResults: [PatchEnqueueResult] = []
+            XCTAssertEqual(coordinator.updateSoloSlots([1]) { okResults.append($0) }, .pendingAsync)
+            bridge.flushMidiProducerSync()
+            XCTAssertEqual(okResults, [.enqueued])
+            XCTAssertEqual(coordinator.confirmedPatchUpdateCount, 1)
+
+            box.lock.lock()
+            box.rejectPatchEnqueue = true
+            box.lock.unlock()
+            var failResults: [PatchEnqueueResult] = []
+            XCTAssertEqual(coordinator.updateSoloSlots([2]) { failResults.append($0) }, .pendingAsync)
+            bridge.flushMidiProducerSync()
+            XCTAssertEqual(failResults, [.droppedByCore])
+            XCTAssertEqual(coordinator.rejectedPatchUpdateCount, 1)
+
+            // Teardown race with pending operation: deterministic manual completion stub
+            let manualStub = ManualCompletionPatchOutputStub()
+            let raceCoordinator = try FeatureARuntimeCoordinator(
+                session: PresetStateSession(patchState: LivePatchState()),
+                midiOutput: bridge,
+                patchOutput: manualStub
+            )
+            var raceResults: [PatchEnqueueResult] = []
+            XCTAssertEqual(raceCoordinator.updateSoloSlots([0]) { raceResults.append($0) }, .pendingAsync)
+            XCTAssertEqual(raceCoordinator.pendingPatchUpdateCount, 1)
+
+            raceCoordinator.teardown()
+            manualStub.completeNext(with: .enqueued)
+            manualStub.completeNext(with: .enqueued) // duplicate attempt must be ignored
+            XCTAssertEqual(raceResults, [.cancelledOnTeardown])
+            XCTAssertEqual(raceCoordinator.pendingPatchUpdateCount, 0)
+            XCTAssertEqual(raceCoordinator.confirmedPatchUpdateCount, 0)
+
+            // 5. Exactly-once guarantee even if a backend invokes completion and returns .rejectedInvalid
+            let doubleStub = DoubleCallbackInvalidPatchOutputStub()
+            let doubleCoordinator = try FeatureARuntimeCoordinator(
+                session: PresetStateSession(patchState: LivePatchState()),
+                midiOutput: bridge,
+                patchOutput: doubleStub
+            )
+            var doubleResults: [PatchEnqueueResult] = []
+            XCTAssertEqual(doubleCoordinator.updateSoloSlots([0]) { doubleResults.append($0) }, .rejectedInvalid)
+            XCTAssertEqual(doubleResults.count, 1)
+            XCTAssertEqual(doubleResults, [.droppedByCore])
+
+            bridge.teardown()
+        }
+    }
+}
+
+private final class ManualCompletionPatchOutputStub: PatchRuntimeOutput {
+    private var completions: [(PatchEnqueueResult) -> Void] = []
+
+    func submitPatchUpdate(_ patch: LivePatchState, flags: PatchUpdateFlags, isFadeFrame: Bool, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        if let completion { completions.append(completion) }
+        return .pendingAsync
+    }
+    func setChannelMix(slotIndex: Int, mix: ChannelMix, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        if let completion { completions.append(completion) }
+        return .pendingAsync
+    }
+    func setBusMix(busIndex: Int, mix: BusMix, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        if let completion { completions.append(completion) }
+        return .pendingAsync
+    }
+    func setSoloSlots(_ soloSlots: Set<Int>, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        if let completion { completions.append(completion) }
+        return .pendingAsync
+    }
+    func setTranspose(globalTranspose: Int?, slotTransposes: [Int: Int], busTransposes: [Int: Int], completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        if let completion { completions.append(completion) }
+        return .pendingAsync
+    }
+    func tryReadAppliedPatchEpoch() -> UInt64? { nil }
+
+    func completeNext(with result: PatchEnqueueResult) {
+        for c in completions {
+            c(result)
+        }
+    }
+}
+
+private final class DoubleCallbackInvalidPatchOutputStub: PatchRuntimeOutput {
+    func submitPatchUpdate(_ patch: LivePatchState, flags: PatchUpdateFlags, isFadeFrame: Bool, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        completion?(.droppedByCore)
+        return .rejectedInvalid
+    }
+    func setChannelMix(slotIndex: Int, mix: ChannelMix, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        completion?(.droppedByCore)
+        return .rejectedInvalid
+    }
+    func setBusMix(busIndex: Int, mix: BusMix, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        completion?(.droppedByCore)
+        return .rejectedInvalid
+    }
+    func setSoloSlots(_ soloSlots: Set<Int>, completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        completion?(.droppedByCore)
+        return .rejectedInvalid
+    }
+    func setTranspose(globalTranspose: Int?, slotTransposes: [Int: Int], busTransposes: [Int: Int], completion: ((PatchEnqueueResult) -> Void)?) -> PatchDispatchStatus {
+        completion?(.droppedByCore)
+        return .rejectedInvalid
+    }
+    func tryReadAppliedPatchEpoch() -> UInt64? { nil }
 }
