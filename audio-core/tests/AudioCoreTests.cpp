@@ -477,6 +477,20 @@ static void testInstrumentPublicationRetirementAndLifecycle() {
         stopRenderer.store(true, std::memory_order_release);
         renderer.join();
         while (concurrentCore.collectRetiredInstrument()) {}
+        // An in-flight render() that already passed applyInstrumentPublicationAtBlockBoundary()
+        // can satisfy the renderCalls increment above before adopting the newest published bundle.
+        // Flush any remaining pending publications on the quiescent control thread (bounded).
+        float drainLeft[16]{};
+        float drainRight[16]{};
+        uint64_t drainFrame = 0U;
+        for (uint32_t step = 0U; step < kConcurrentReplacements; ++step) {
+            if (concurrentDestroyed.load(std::memory_order_acquire) == kConcurrentReplacements - 1U) {
+                break;
+            }
+            concurrentCore.render(drainLeft, drainRight, 16U, 48000.0, 100U, false, drainFrame);
+            drainFrame += 16U;
+            while (concurrentCore.collectRetiredInstrument()) {}
+        }
         REQUIRE(concurrentDestroyed.load(std::memory_order_acquire) == kConcurrentReplacements - 1U);
     }
     REQUIRE(concurrentDestroyed.load(std::memory_order_acquire) == 500U);
