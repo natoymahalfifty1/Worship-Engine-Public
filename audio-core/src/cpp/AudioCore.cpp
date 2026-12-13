@@ -23,7 +23,8 @@ bool AudioFormatContract::isValid() const noexcept {
 }
 
 AudioCore::AudioCore(const AudioFormatContract& format) noexcept
-    : patchStorage_(new (std::nothrow) PatchStorage{}) {
+    : patchStorage_(new (std::nothrow) PatchStorage{}),
+      mixer_(new (std::nothrow) AudioMixer{}) {
     if (format.isValid()) {
         format_ = format;
     }
@@ -178,6 +179,9 @@ bool AudioCore::prepare(const AudioFormatContract& format) noexcept {
     metricCoalescedFadeUpdates_.store(0ULL, std::memory_order_relaxed);
     transport_.reset(120.0, format.sampleRate);
     arpScheduler_.reset();
+    if (mixer_) {
+        mixer_->reset();
+    }
     invalidMidiOffsets_ = 0ULL;
     nextEnqueueSeq_ = 1ULL;
     dispatchedMidiEvents_ = 0ULL;
@@ -587,7 +591,76 @@ void AudioCore::setMasterGain(float linearGain) noexcept {
     masterGain_.store(clamped, std::memory_order_release);
 }
 
+bool AudioCore::setMixerRoutingMatrix(const MixerRoutingMatrix& routing) noexcept {
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire) ||
+        activeCallbacks_.load(std::memory_order_acquire) != 0U ||
+        sessionActive_.load(std::memory_order_acquire) ||
+        !mixer_) {
+        return false;
+    }
+    mixer_->setRoutingMatrix(routing);
+    return true;
+}
+
+bool AudioCore::setMixerMasterPan(double pan) noexcept {
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire) ||
+        activeCallbacks_.load(std::memory_order_acquire) != 0U ||
+        sessionActive_.load(std::memory_order_acquire) ||
+        !mixer_) {
+        return false;
+    }
+    mixer_->setMasterPan(pan);
+    return true;
+}
+
+bool AudioCore::setMixerRampSamples(uint32_t rampSamples) noexcept {
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire) ||
+        activeCallbacks_.load(std::memory_order_acquire) != 0U ||
+        sessionActive_.load(std::memory_order_acquire) ||
+        !mixer_) {
+        return false;
+    }
+    mixer_->setRampSamples(rampSamples);
+    return true;
+}
+
+bool AudioCore::setMixerPanMode(MixerPanMode mode) noexcept {
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire) ||
+        activeCallbacks_.load(std::memory_order_acquire) != 0U ||
+        sessionActive_.load(std::memory_order_acquire) ||
+        !mixer_) {
+        return false;
+    }
+    mixer_->setPanMode(mode);
+    return true;
+}
+
 void AudioCore::render(
+    float* outLeft,
+    float* outRight,
+    uint32_t frameCount,
+    double sampleRate,
+    uint64_t renderDurationNs,
+    bool hostDiscontinuity,
+    uint64_t sampleTime) noexcept {
+    static constexpr std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS> kEmptySlotInputs{};
+    renderWithSlotInputs(
+        kEmptySlotInputs,
+        outLeft,
+        outRight,
+        frameCount,
+        sampleRate,
+        renderDurationNs,
+        hostDiscontinuity,
+        sampleTime);
+}
+
+void AudioCore::renderWithSlotInputs(
+    const std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS>& slotInputs,
     float* outLeft,
     float* outRight,
     uint32_t frameCount,
@@ -865,6 +938,11 @@ void AudioCore::render(
         }
         dispatchedTraceRing_.push(MidiWireEvent{timed.status, timed.data1, timed.data2, timed.sampleOffset});
         dispatchedMidiEvents_ += 1ULL;
+    }
+
+    // 7. Execute engine-owned AudioMixer over the RT-owned patch state and slot inputs.
+    if (mixer_ && patchStorage_ && outLeft != nullptr && outRight != nullptr && frames > 0U) {
+        mixer_->processBlock(patchStorage_->rtPatchState, slotInputs, outLeft, outRight, frames);
     }
 
     const uint64_t reqEpoch = requestedResetEpoch_.load(std::memory_order_acquire);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "inpraise_audio_core.h"
+#include "AudioMixer.hpp"
 #include "TransportAndArp.hpp"
 
 #include <array>
@@ -240,6 +241,24 @@ public:
         bool hostDiscontinuity,
         uint64_t sampleTime = std::numeric_limits<uint64_t>::max()) noexcept;
 
+    /// Additive internal C++ render entry point accepting 16 prepared/synthetic stereo slot buffers.
+    /// Preserves C ABI v1 (`wk_core_render` forwards all-null slot inputs).
+    void renderWithSlotInputs(
+        const std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS>& slotInputs,
+        float* outLeft,
+        float* outRight,
+        uint32_t frameCount,
+        double sampleRate,
+        uint64_t renderDurationNs,
+        bool hostDiscontinuity,
+        uint64_t sampleTime = std::numeric_limits<uint64_t>::max()) noexcept;
+
+    /// Quiescent-only mixer configuration helpers (`activeCallbacks == 0 && !sessionActive`).
+    bool setMixerRoutingMatrix(const MixerRoutingMatrix& routing) noexcept;
+    bool setMixerMasterPan(double pan) noexcept;
+    bool setMixerRampSamples(uint32_t rampSamples) noexcept;
+    bool setMixerPanMode(MixerPanMode mode) noexcept;
+
     AudioThreadArpScheduler& arpSchedulerForTest() noexcept { return arpScheduler_; }
     const AudioThreadBeatTransport& transportForTest() const noexcept { return transport_; }
 
@@ -285,6 +304,8 @@ private:
         std::array<WKAudioPatchSnapshot, 3> snapshotSlots{};
     };
     std::unique_ptr<PatchStorage> patchStorage_{};
+    // Engine-lifetime heap-owned mixer (~37 KB scratch arrays; never stack-allocated in render()).
+    std::unique_ptr<AudioMixer> mixer_{};
 
     // Barrier-epoch-gated fade overflow (producerMutex_ write, RT-only adopt).
     uint64_t controlBarrierEpoch_{0};

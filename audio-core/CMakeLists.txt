@@ -44,6 +44,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(inpraise_audio_core STATIC
     src/cpp/AudioCore.cpp
     src/cpp/AudioCoreCBridge.cpp
+    src/cpp/AudioMixer.cpp
     src/cpp/TransportAndArp.cpp
     src/cpp/Sf2InputValidator.cpp
     src/cpp/Sf2MemoryBudget.cpp
@@ -81,6 +82,24 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 add_test(NAME audio_core_tests COMMAND audio_core_tests)
+
+add_executable(audio_mixer_tests
+    tests/AudioMixerTests.cpp
+)
+target_link_libraries(audio_mixer_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(audio_mixer_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME audio_mixer_tests COMMAND audio_mixer_tests)
+
+add_executable(audio_core_mixer_integration_tests
+    tests/AudioCoreMixerIntegrationTests.cpp
+)
+target_link_libraries(audio_core_mixer_integration_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(audio_core_mixer_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME audio_core_mixer_integration_tests COMMAND audio_core_mixer_integration_tests)
 
 # Defensive SF2 structural/index validation boundary. It is intentionally a
 # separate component and does not call TinySoundFont or AudioCore::render().
