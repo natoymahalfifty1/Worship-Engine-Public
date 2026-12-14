@@ -74,6 +74,17 @@ bool AudioCore::shutdown() noexcept {
     }
     delete activeInstrument_;
     activeInstrument_ = nullptr;
+    SlotInstrumentCommand slotCmd{};
+    while (slotPublicationRing_.pop(slotCmd)) {
+        delete slotCmd.bundle;
+    }
+    while (slotRetiredRing_.pop(resource)) {
+        delete resource;
+    }
+    for (auto& slotBundle : activeSlotInstruments_) {
+        delete slotBundle;
+        slotBundle = nullptr;
+    }
     shutdownComplete_ = true;
     return true;
 }
@@ -545,14 +556,92 @@ bool AudioCore::publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noe
     return true;
 }
 
+bool AudioCore::publishSlotInstrument(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept {
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS || !bundle) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const SlotInstrumentCommand cmd{slotIndex, bundle.get()};
+    if (!slotPublicationRing_.push(cmd)) {
+        return false;
+    }
+    bundle.release();
+    return true;
+}
+
+bool AudioCore::clearSlotInstrument(uint8_t slotIndex) noexcept {
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS) {
+        return false;
+    }
+    const std::lock_guard<std::mutex> producerLock(producerMutex_);
+    if (shutdownRequested_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const SlotInstrumentCommand cmd{slotIndex, nullptr};
+    return slotPublicationRing_.push(cmd);
+}
+
+const InstrumentBundle* AudioCore::activeSlotInstrumentForTest(uint8_t slotIndex) const noexcept {
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS) {
+        return nullptr;
+    }
+    return activeSlotInstruments_[slotIndex];
+}
+
 bool AudioCore::collectRetiredInstrument() noexcept {
     const std::lock_guard<std::mutex> retirementLock(retirementConsumerMutex_);
     InstrumentBundle* resource = nullptr;
-    if (!retiredInstrumentRing_.pop(resource)) {
-        return false;
+    if (preferSlotRetiredNext_) {
+        if (slotRetiredRing_.pop(resource)) {
+            preferSlotRetiredNext_ = false;
+            delete resource;
+            return true;
+        }
+        if (retiredInstrumentRing_.pop(resource)) {
+            preferSlotRetiredNext_ = true;
+            delete resource;
+            return true;
+        }
+    } else {
+        if (retiredInstrumentRing_.pop(resource)) {
+            preferSlotRetiredNext_ = true;
+            delete resource;
+            return true;
+        }
+        if (slotRetiredRing_.pop(resource)) {
+            preferSlotRetiredNext_ = false;
+            delete resource;
+            return true;
+        }
     }
-    delete resource;
-    return true;
+    return false;
+}
+
+void AudioCore::applySlotInstrumentPublicationsAtBlockBoundary() noexcept {
+    for (uint32_t i = 0U; i < kSlotInstrumentQueueCapacity; ++i) {
+        SlotInstrumentCommand cmd{};
+        if (!slotPublicationRing_.peek(cmd)) {
+            break;
+        }
+        if (cmd.slotIndex >= WK_AUDIO_MAX_SLOTS) {
+            slotPublicationRing_.pop(cmd);
+            continue;
+        }
+        InstrumentBundle* previous = activeSlotInstruments_[cmd.slotIndex];
+        if (previous != nullptr && slotRetiredRing_.queuedCount() >= kSlotInstrumentQueueCapacity) {
+            // Defer replacement/unload until control thread frees retirement capacity.
+            break;
+        }
+        slotPublicationRing_.pop(cmd);
+        activeSlotInstruments_[cmd.slotIndex] = cmd.bundle;
+        if (previous != nullptr) {
+            const bool retired = slotRetiredRing_.push(previous);
+            (void)retired; // Guaranteed by reservation check and single RT producer.
+        }
+    }
 }
 
 void AudioCore::applyInstrumentPublicationAtBlockBoundary() noexcept {
@@ -718,6 +807,7 @@ void AudioCore::renderWithSlotInputs(
         return;
     }
     applyInstrumentPublicationAtBlockBoundary();
+    applySlotInstrumentPublicationsAtBlockBoundary();
     const uint32_t frames = frameCount;
     if (outLeft != nullptr && frames > 0U) {
         std::memset(outLeft, 0, static_cast<size_t>(frames) * sizeof(float));

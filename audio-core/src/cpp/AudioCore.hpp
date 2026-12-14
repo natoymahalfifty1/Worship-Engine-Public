@@ -222,6 +222,14 @@ public:
     /// Control/worker producer; concurrent producers are serialized internally.
     /// Transfers ownership to the bounded control-to-audio queue on success.
     bool publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noexcept;
+    /// Additive bounded 16-slot instrument publication (M2).
+    /// Transfers ownership of `bundle` to `slotPublicationRing_` on success;
+    /// leaves `bundle` owned by the caller on invalid slot, shutdown, or full queue.
+    bool publishSlotInstrument(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept;
+    /// Enqueues a safe block-boundary unload (`nullptr`) for `slotIndex`.
+    bool clearSlotInstrument(uint8_t slotIndex) noexcept;
+    /// Inspection helper for deterministic tests (call only when quiescent or single-threaded).
+    const InstrumentBundle* activeSlotInstrumentForTest(uint8_t slotIndex) const noexcept;
     /// Control/worker consumer; concurrent control callers are serialized
     /// through dequeue and destruction. PayloadDestroy must not re-enter AudioCore.
     bool collectRetiredInstrument() noexcept;
@@ -275,7 +283,13 @@ public:
 
 private:
     static constexpr uint32_t kInstrumentQueueCapacity = 4U;
+    static constexpr uint32_t kSlotInstrumentQueueCapacity = 32U;
+    struct SlotInstrumentCommand {
+        uint8_t slotIndex{0U};
+        InstrumentBundle* bundle{nullptr};
+    };
     void applyInstrumentPublicationAtBlockBoundary() noexcept;
+    void applySlotInstrumentPublicationsAtBlockBoundary() noexcept;
     void applyPatchUpdateToRtState(const WKAudioPatchUpdate& update) noexcept;
     void publishPatchSnapshot() noexcept;
     static bool isValidPatchUpdate(const WKAudioPatchUpdate& update) noexcept;
@@ -291,6 +305,7 @@ private:
     mutable std::mutex producerMutex_{};
     // Control-side only; serializes retirement dequeue with shutdown draining.
     std::mutex retirementConsumerMutex_{};
+    bool preferSlotRetiredNext_{false}; // protected by retirementConsumerMutex_
     SpscMidiRing<1024> midiRing_{};
     SpscRing<ArpCommand, 512> arpCommandRing_{};
     // Preallocated patch/fade/snapshot storage (constructor-owned, zero RT allocations).
@@ -331,6 +346,9 @@ private:
     SpscRing<InstrumentBundle*, kInstrumentQueueCapacity> instrumentPublicationRing_{};
     SpscRing<InstrumentBundle*, kInstrumentQueueCapacity> retiredInstrumentRing_{};
     InstrumentBundle* activeInstrument_{nullptr};
+    SpscRing<SlotInstrumentCommand, kSlotInstrumentQueueCapacity> slotPublicationRing_{};
+    SpscRing<InstrumentBundle*, kSlotInstrumentQueueCapacity> slotRetiredRing_{};
+    std::array<InstrumentBundle*, WK_AUDIO_MAX_SLOTS> activeSlotInstruments_{};
     SpscMidiRing<2048> dispatchedTraceRing_{};
     RenderWorkspace renderWorkspace_{};
 

@@ -52,6 +52,7 @@ add_library(inpraise_audio_core STATIC
     src/cpp/TsfSf2Loader.cpp
     src/cpp/Sf2FileSource.cpp
     src/cpp/TsfInstrumentBundle.cpp
+    src/cpp/SamplePool.cpp
     src/cpp/TinySoundFontImpl.cpp
 )
 
@@ -135,6 +136,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(sf2_m1_bundle_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME sf2_m1_bundle_tests COMMAND sf2_m1_bundle_tests)
+
+# TASK 011-C M2: Shared SamplePool deduplication/refcount and bounded 16-slot
+# AudioCore instrument publication/retirement tests (off-RT destruction only).
+add_executable(sample_pool_and_slots_tests
+    tests/SamplePoolAndSlotsTests.cpp
+)
+target_link_libraries(sample_pool_and_slots_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(sample_pool_and_slots_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME sample_pool_and_slots_tests COMMAND sample_pool_and_slots_tests)
 
 # Isolated parser audit. This executable compiles the existing single TSF
 # implementation source with test-only allocator hooks and does not link the
