@@ -131,13 +131,13 @@ public final class PresetStateSession {
         applyingState = true
         defer { applyingState = false }
 
-        let targetWheel: Int?
+        let targetWheel: Int
         if !keepCurrentModWheel {
             let clamped = ModWheelUtilities.clamp(state.snapshot.modWheel ?? 0)
             setModWheel(clamped, notify: false)
             targetWheel = clamped
         } else {
-            targetWheel = nil
+            targetWheel = currentModWheel
         }
 
         if var livePatch = patchState {
@@ -145,7 +145,8 @@ public final class PresetStateSession {
                 state.snapshot,
                 patch: &livePatch,
                 modWheel: targetWheel,
-                options: options
+                options: options,
+                modWheelControlApplier: ModWheelControls.defaultApplier
             )
             patchState = livePatch
         }
@@ -185,14 +186,15 @@ public final class PresetStateSession {
         if clampedProgress >= 1.0 {
             if var livePatch = patchState {
                 applyingState = true
-                let targetWheel: Int? = keepCurrentModWheel
-                    ? nil
+                let targetWheel: Int = keepCurrentModWheel
+                    ? currentModWheel
                     : ModWheelUtilities.clamp(target.snapshot.modWheel ?? 0)
                 PresetStateRecall.applyToPatch(
                     target.snapshot,
                     patch: &livePatch,
                     modWheel: targetWheel,
-                    options: options
+                    options: options,
+                    modWheelControlApplier: ModWheelControls.defaultApplier
                 )
                 patchState = livePatch
                 applyingState = false

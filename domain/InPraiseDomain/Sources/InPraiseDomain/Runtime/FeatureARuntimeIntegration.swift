@@ -403,6 +403,37 @@ public final class FeatureARuntimeCoordinator {
         let clamped = ModWheelUtilities.clamp(rawValue)
         let beforeStates = session.states
         session.setModWheel(clamped, notify: true)
+
+        if var patch = session.patchState {
+            let beforeMasterVolume = patch.masterVolume
+            let beforeSlotsMix = patch.slots.map(\.mix)
+            let beforeSlotsTone = patch.slots.map(\.tone)
+            let beforeBusesMix = patch.buses.map(\.mix)
+            let beforeBusesTone = patch.buses.map(\.tone)
+            let flags = ModWheelControls.apply(modWheelValue: clamped, to: &patch)
+            if !flags.isEmpty {
+                let masterChanged = patch.masterVolume != beforeMasterVolume
+                let slotMixChanged = patch.slots.indices.contains { patch.slots[$0].mix != beforeSlotsMix[$0] }
+                let slotToneChanged = patch.slots.indices.contains { patch.slots[$0].tone != beforeSlotsTone[$0] }
+                let busMixChanged = patch.buses.indices.contains { patch.buses[$0].mix != beforeBusesMix[$0] }
+                let busToneChanged = patch.buses.indices.contains { patch.buses[$0].tone != beforeBusesTone[$0] }
+                var updateFlags: PatchUpdateFlags = []
+                if flags.master && masterChanged {
+                    updateFlags.insert(.master)
+                }
+                if (flags.busMix && busMixChanged) || (!flags.slots.isEmpty && slotMixChanged) {
+                    updateFlags.insert(.levels)
+                }
+                if (!flags.busEffects.isEmpty && busToneChanged) || (!flags.slots.isEmpty && slotToneChanged) {
+                    updateFlags.insert(.audioEffects)
+                }
+                session.patchState = patch
+                if !updateFlags.isEmpty {
+                    submitPatchToOutput(patch, flags: updateFlags, isFadeFrame: false)
+                }
+            }
+        }
+
         midiOutput.send(.modWheel(channel: channel, value: clamped))
         if session.states != beforeStates {
             try persist()
