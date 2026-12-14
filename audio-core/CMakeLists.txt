@@ -50,6 +50,8 @@ add_library(inpraise_audio_core STATIC
     src/cpp/Sf2MemoryBudget.cpp
     src/cpp/ImmutableSf2Input.cpp
     src/cpp/TsfSf2Loader.cpp
+    src/cpp/Sf2FileSource.cpp
+    src/cpp/TsfInstrumentBundle.cpp
     src/cpp/TinySoundFontImpl.cpp
 )
 
@@ -122,6 +124,17 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(sf2_loader_boundary_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME sf2_loader_boundary_tests COMMAND sf2_loader_boundary_tests)
+
+# TASK 011-C M1: Bounded file InputSource adapter and LoadedSoundFont ->
+# InstrumentBundle ownership wrapper tests (off-RT, no playback/synthesis).
+add_executable(sf2_m1_bundle_tests
+    tests/Sf2M1BundleTests.cpp
+)
+target_link_libraries(sf2_m1_bundle_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(sf2_m1_bundle_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME sf2_m1_bundle_tests COMMAND sf2_m1_bundle_tests)
 
 # Isolated parser audit. This executable compiles the existing single TSF
 # implementation source with test-only allocator hooks and does not link the
