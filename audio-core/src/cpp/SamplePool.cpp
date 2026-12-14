@@ -122,7 +122,13 @@ std::size_t SamplePool::evictUnused() noexcept {
         const std::lock_guard<std::mutex> lock(poolMutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->second.use_count() == 1L) {
-                evicted.push_back(std::move(it->second));
+                try {
+                    // Copy first so if vector growth throws std::bad_alloc,
+                    // entries_ retains intact ownership and noexcept holds.
+                    evicted.push_back(it->second);
+                } catch (...) {
+                    break;
+                }
                 it = entries_.erase(it);
             } else {
                 ++it;
@@ -150,7 +156,8 @@ long SamplePool::useCount(const std::string& key) const noexcept {
 
 const SamplePoolBundlePayload* inspectSamplePoolBundle(
     const inpraise::core::InstrumentBundle* bundle) noexcept {
-    if (bundle == nullptr || bundle->payload() == nullptr) {
+    if (bundle == nullptr || bundle->payload() == nullptr ||
+        !bundle->hasDestroyer(&destroySamplePoolBundlePayload)) {
         return nullptr;
     }
     return static_cast<const SamplePoolBundlePayload*>(bundle->payload());

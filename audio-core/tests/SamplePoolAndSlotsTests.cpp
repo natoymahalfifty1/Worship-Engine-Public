@@ -515,6 +515,61 @@ bool testCollectRetiredAlternatesBetweenLegacyAndSlotQueues() {
     return ok;
 }
 
+bool testInspectSamplePoolBundleTypeSafetyAndEvictNoexcept() {
+    TempFile file("inspect");
+    bool ok = check(file.write(buildValidSf2()), "write SF2 for inspect type safety test");
+
+    Sf2MemoryBudget budget(1024U * 1024U);
+    const ValidationPolicy policy{1024U * 1024U, 1024U * 1024U};
+    SamplePool pool;
+    static_assert(noexcept(pool.evictUnused()), "evictUnused must remain noexcept");
+
+    // Null bundle rejected.
+    ok = ok && check(inspectSamplePoolBundle(nullptr) == nullptr, "null bundle rejected");
+
+    // Null-payload bundle rejected.
+    auto emptyBundle = InstrumentBundle::create(nullptr, 0U, nullptr);
+    ok = ok && check(emptyBundle != nullptr, "empty bundle created");
+    ok = ok && check(inspectSamplePoolBundle(emptyBundle.get()) == nullptr,
+                     "null-payload bundle rejected");
+
+    // Foreign payload bundle with non-SamplePool destroyer rejected without type confusion.
+    static std::atomic<int> foreignDestroyed{0};
+    foreignDestroyed.store(0);
+    struct ForeignPayload {
+        int magic{0x12345678};
+    };
+    auto* foreignRaw = new ForeignPayload{};
+    auto foreignDestroy = [](void* p) noexcept {
+        delete static_cast<ForeignPayload*>(p);
+        foreignDestroyed.fetch_add(1);
+    };
+    auto foreignBundle = InstrumentBundle::create(foreignRaw, sizeof(ForeignPayload), foreignDestroy);
+    ok = ok && check(foreignBundle != nullptr, "foreign bundle created");
+    ok = ok && check(inspectSamplePoolBundle(foreignBundle.get()) == nullptr,
+                     "foreign bundle rejected by destroyer check");
+    foreignBundle.reset();
+    ok = ok && check(foreignDestroyed.load() == 1, "foreign bundle destroyed cleanly");
+
+    // Authentic SamplePool bundle accepted.
+    auto loaded = pool.loadOrGetFromFile("inspect-key", file.path(), policy, budget);
+    ok = ok && check(loaded.loaded(), "load SF2 for inspect test");
+    loaded.entry.reset();
+    auto poolBundle = pool.acquireBundle("inspect-key");
+    ok = ok && check(poolBundle != nullptr, "acquire authentic pool bundle");
+    const SamplePoolBundlePayload* inspected = inspectSamplePoolBundle(poolBundle.get());
+    ok = ok && check(inspected != nullptr, "authentic pool bundle accepted");
+    if (inspected != nullptr) {
+        ok = ok && check(inspected->entry().key() == "inspect-key", "inspected key matches");
+    }
+    poolBundle.reset();
+
+    ok = ok && check(pool.evictUnused() == 1U, "evictUnused reclaims single unreferenced entry");
+    ok = ok && check(pool.evictUnused() == 0U, "repeated evictUnused is safe no-op");
+    ok = ok && check(budget.snapshot().usedBytes == 0U, "budget returns to 0 after eviction");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -527,10 +582,11 @@ int main() {
     ok = testConcurrentSameKeyLoadRaceAndDetachedPoolLifetime() && ok;
     ok = testShutdownDrainsWithoutPriorCollectAndOversizedSliceSkipped() && ok;
     ok = testCollectRetiredAlternatesBetweenLegacyAndSlotQueues() && ok;
+    ok = testInspectSamplePoolBundleTypeSafetyAndEvictNoexcept() && ok;
     if (!ok) {
         std::fprintf(stderr, "sample_pool_and_slots_tests: FAILED\n");
         return 1;
     }
-    std::printf("All 8 sample_pool_and_slots_tests passed.\n");
+    std::printf("All 9 sample_pool_and_slots_tests passed.\n");
     return 0;
 }

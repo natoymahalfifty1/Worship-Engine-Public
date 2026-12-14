@@ -46,6 +46,7 @@ public:
 
     const void* payload() const noexcept { return payload_; }
     size_t accountedBytes() const noexcept { return accountedBytes_; }
+    bool hasDestroyer(PayloadDestroy destroy) const noexcept { return destroy_ == destroy; }
 
 private:
     InstrumentBundle(void* payload, size_t accountedBytes, PayloadDestroy destroy) noexcept
