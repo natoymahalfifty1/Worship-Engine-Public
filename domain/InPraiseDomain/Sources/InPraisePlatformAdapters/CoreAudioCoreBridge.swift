@@ -417,6 +417,62 @@ public struct AudioCoreSf2SlotState: Equatable, Sendable {
     }
 }
 
+/// Configuration for periodic off-RT SF2 retirement collection and sample eviction (M3-3A3).
+public struct AudioCoreMaintenanceConfig: Equatable, Sendable {
+    public let intervalSeconds: TimeInterval
+    public let maxCollectionsPerCycle: Int
+    public let evictAfterCollection: Bool
+
+    public init(
+        intervalSeconds: TimeInterval = 0.100,
+        maxCollectionsPerCycle: Int = 8,
+        evictAfterCollection: Bool = true
+    ) {
+        self.intervalSeconds = intervalSeconds
+        self.maxCollectionsPerCycle = maxCollectionsPerCycle
+        self.evictAfterCollection = evictAfterCollection
+    }
+
+    public var isValid: Bool {
+        intervalSeconds.isFinite && intervalSeconds > 0 && maxCollectionsPerCycle >= 1
+    }
+
+    /// Overflow-safe conversion to `DispatchTimeInterval` that never traps, overflows
+    /// internal nanosecond arithmetic, or produces a zero interval for finite positive inputs.
+    func dispatchInterval() -> DispatchTimeInterval? {
+        guard isValid else { return nil }
+        let maxSafeSeconds = 1_000_000_000 // ~31.7 years; safe even if multiplied by 1e9 in Int64.
+        if intervalSeconds >= Double(maxSafeSeconds) {
+            return .seconds(maxSafeSeconds)
+        }
+        if intervalSeconds >= 1.0 {
+            let ms = (intervalSeconds * 1_000.0).rounded()
+            return .milliseconds(max(1_000, Int(ms)))
+        }
+        let ns = (intervalSeconds * 1_000_000_000.0).rounded(.up)
+        return .nanoseconds(max(1, Int(ns)))
+    }
+}
+
+/// Bounded summary returned by a single maintenance cycle (M3-3A3).
+public struct AudioCoreMaintenanceCycleResult: Equatable, Sendable {
+    public let collectedCount: Int
+    public let evictedSampleCount: Int
+
+    public init(collectedCount: Int, evictedSampleCount: Int) {
+        self.collectedCount = collectedCount
+        self.evictedSampleCount = evictedSampleCount
+    }
+}
+
+/// Result of calling `CoreAudioCoreBridge.startMaintenance(config:)`.
+public enum AudioCoreMaintenanceStartResult: Equatable, Sendable {
+    case started
+    case rejectedInvalidConfig
+    case rejectedTeardown
+    case rejectedEpochExhausted
+}
+
 /// Narrow C ABI facade matching `audio-core/include/inpraise_audio_core.h`.
 /// Note: `wk_core_set_mod_wheel` is intentionally omitted here because bypassing `enqueueMidi`
 /// allows Mod Wheel writes to overtake queued MIDI events in `SpscMidiRing`.
@@ -532,8 +588,10 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         let stateLock = NSCondition()
         let producerQueue: DispatchQueue
         let sf2LoaderQueue: DispatchQueue
+        let maintenanceQueue: DispatchQueue
         let sf2LoaderQueueKey = DispatchSpecificKey<UInt8>()
         let producerQueueKey = DispatchSpecificKey<UInt8>()
+        let maintenanceQueueKey = DispatchSpecificKey<UInt8>()
         let completionDepthKey = "com.inpraise.audiocore.completionDepth"
 
         var lifecycleState: LifecycleState = .active
@@ -543,6 +601,10 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         var activeControlReads = 0
         var activeLoaderWorkers = 0
         var activeCompletions = 0
+        var activeMaintenanceWorkers = 0
+        var maintenanceTimer: DispatchSourceTimer?
+        var maintenanceEnabled = false
+        var maintenanceEpoch: UInt64 = 0
         var latestGeneration = [UInt64](repeating: 0, count: AudioCoreSf2LoadRequest.maxSlots)
         var desiredAssignment = [AudioCoreSf2LoadRequest?](repeating: nil, count: AudioCoreSf2LoadRequest.maxSlots)
         var confirmedAssignment = [AudioCoreSf2LoadRequest?](repeating: nil, count: AudioCoreSf2LoadRequest.maxSlots)
@@ -557,14 +619,17 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             cabi: AudioCoreCABIProviding,
             handle: AudioCoreOpaqueHandle,
             producerQueue: DispatchQueue,
-            sf2LoaderQueue: DispatchQueue
+            sf2LoaderQueue: DispatchQueue,
+            maintenanceQueue: DispatchQueue
         ) {
             self.cabi = cabi
             self.handle = handle
             self.producerQueue = producerQueue
             self.sf2LoaderQueue = sf2LoaderQueue
+            self.maintenanceQueue = maintenanceQueue
             self.producerQueue.setSpecific(key: producerQueueKey, value: 1)
             self.sf2LoaderQueue.setSpecific(key: sf2LoaderQueueKey, value: 1)
+            self.maintenanceQueue.setSpecific(key: maintenanceQueueKey, value: 1)
         }
 
         deinit {
@@ -580,6 +645,10 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             DispatchQueue.getSpecific(key: producerQueueKey) != nil
         }
 
+        var isOnMaintenanceQueue: Bool {
+            DispatchQueue.getSpecific(key: maintenanceQueueKey) != nil
+        }
+
         var isInsideCompletion: Bool {
             let depth = Thread.current.threadDictionary[completionDepthKey] as? Int ?? 0
             return depth > 0
@@ -589,7 +658,8 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             if lifecycleState == .tearingDown &&
                 activeLoaderWorkers == 0 &&
                 activeControlReads == 0 &&
-                activeCompletions == 0 {
+                activeCompletions == 0 &&
+                activeMaintenanceWorkers == 0 {
                 stateLock.broadcast()
             }
         }
@@ -670,16 +740,119 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             return (closure, AudioCoreSf2AsyncResult(id: entry.id, disposition: disposition, coreOutcome: coreOutcome))
         }
 
+        func startMaintenance(config: AudioCoreMaintenanceConfig) -> AudioCoreMaintenanceStartResult {
+            guard let interval = config.dispatchInterval() else {
+                return .rejectedInvalidConfig
+            }
+
+            let previousTimer: DispatchSourceTimer?
+            stateLock.lock()
+            guard lifecycleState == .active, !isTornDown else {
+                stateLock.unlock()
+                return .rejectedTeardown
+            }
+            guard maintenanceEpoch < UInt64.max else {
+                stateLock.unlock()
+                return .rejectedEpochExhausted
+            }
+
+            previousTimer = maintenanceTimer
+            maintenanceTimer = nil
+            let newEpoch = maintenanceEpoch + 1
+            maintenanceEpoch = newEpoch
+            maintenanceEnabled = true
+
+            let timer = DispatchSource.makeTimerSource(queue: maintenanceQueue)
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(5))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                _ = self.executeMaintenanceCycle(
+                    maxCollections: config.maxCollectionsPerCycle,
+                    evictAfterCollection: config.evictAfterCollection,
+                    requiredEpoch: newEpoch
+                )
+            }
+            maintenanceTimer = timer
+            // Resume exactly once under `stateLock` immediately after `setEventHandler` so
+            // no racing `stopMaintenance()` or `requestTeardown()` can cancel an unresumed timer.
+            timer.resume()
+            stateLock.unlock()
+
+            previousTimer?.cancel()
+            return .started
+        }
+
+        func stopMaintenance() {
+            stateLock.lock()
+            maintenanceEnabled = false
+            let detachedTimer = maintenanceTimer
+            maintenanceTimer = nil
+            stateLock.unlock()
+            detachedTimer?.cancel()
+        }
+
+        /// Executes one bounded maintenance cycle under a single cycle-level admission lease.
+        /// Atomically acquires/releases `activeMaintenanceWorkers` and `activeControlReads` so
+        /// teardown waits for the entire bounded collect + evict cycle without blocking on entry.
+        func executeMaintenanceCycle(
+            maxCollections: Int,
+            evictAfterCollection: Bool,
+            requiredEpoch: UInt64?
+        ) -> AudioCoreMaintenanceCycleResult {
+            guard maxCollections >= 1 else {
+                return AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0)
+            }
+
+            stateLock.lock()
+            guard lifecycleState == .active, !isTornDown else {
+                stateLock.unlock()
+                return AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0)
+            }
+            if let expectedEpoch = requiredEpoch {
+                guard maintenanceEnabled, maintenanceEpoch == expectedEpoch else {
+                    stateLock.unlock()
+                    return AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0)
+                }
+            }
+            activeMaintenanceWorkers += 1
+            activeControlReads += 1
+            stateLock.unlock()
+
+            defer {
+                stateLock.lock()
+                activeMaintenanceWorkers -= 1
+                activeControlReads -= 1
+                wakeDestroyerIfQuiescentLocked()
+                stateLock.unlock()
+            }
+
+            var collected = 0
+            for _ in 0..<maxCollections {
+                if cabi.collectRetired(handle) {
+                    collected += 1
+                } else {
+                    break
+                }
+            }
+            let evicted = (evictAfterCollection && collected > 0) ? cabi.evictUnusedSamples(handle) : 0
+            return AudioCoreMaintenanceCycleResult(collectedCount: collected, evictedSampleCount: evicted)
+        }
+
         func requestTeardown() {
-            let unsafeToWait = isOnLoaderQueue || isOnProducerQueue || isInsideCompletion
+            let unsafeToWait = isOnLoaderQueue || isOnProducerQueue || isOnMaintenanceQueue || isInsideCompletion
             var enteredTearingDownObserver: ((TeardownObserverEvent) -> Void)?
             var waitingObserver: ((TeardownObserverEvent) -> Void)?
+            var detachedTimer: DispatchSourceTimer?
             var shouldRunDestroy = false
 
             stateLock.lock()
+            maintenanceEnabled = false
+            detachedTimer = maintenanceTimer
+            maintenanceTimer = nil
             switch lifecycleState {
             case .destroyed:
                 stateLock.unlock()
+                detachedTimer?.cancel()
                 return
             case .tearingDown:
                 if !destroyStarted {
@@ -699,6 +872,7 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             }
             stateLock.unlock()
 
+            detachedTimer?.cancel()
             enteredTearingDownObserver?(.enteredTearingDown)
 
             if shouldRunDestroy {
@@ -766,7 +940,7 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
 
         private func runDestroy() {
             stateLock.lock()
-            while activeLoaderWorkers > 0 || activeControlReads > 0 || activeCompletions > 0 {
+            while activeLoaderWorkers > 0 || activeControlReads > 0 || activeCompletions > 0 || activeMaintenanceWorkers > 0 {
                 stateLock.wait()
             }
             let finishedObserver = teardownObserverForTest
@@ -812,6 +986,50 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         return owner.activeLoaderWorkers
     }
 
+    var activeMaintenanceWorkerCountForTest: Int {
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.activeMaintenanceWorkers
+    }
+
+    var isOnMaintenanceQueueForTest: Bool {
+        owner.isOnMaintenanceQueue
+    }
+
+    var maintenanceEpochForTest: UInt64 {
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.maintenanceEpoch
+    }
+
+    var isMaintenanceEnabledForTest: Bool {
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.maintenanceEnabled
+    }
+
+    func setMaintenanceEpochForTest(_ epoch: UInt64) {
+        owner.stateLock.lock()
+        owner.maintenanceEpoch = epoch
+        owner.stateLock.unlock()
+    }
+
+    @discardableResult
+    func runScheduledMaintenanceEventForTest(
+        expectedEpoch: UInt64,
+        config: AudioCoreMaintenanceConfig
+    ) -> AudioCoreMaintenanceCycleResult {
+        owner.executeMaintenanceCycle(
+            maxCollections: config.maxCollectionsPerCycle,
+            evictAfterCollection: config.evictAfterCollection,
+            requiredEpoch: expectedEpoch
+        )
+    }
+
+    func runOnMaintenanceQueueForTest(_ block: @escaping () -> Void) {
+        owner.maintenanceQueue.async(execute: block)
+    }
+
     func setSlotGenerationForTest(slotIndex: Int, generation: UInt64) {
         guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else { return }
         owner.stateLock.lock()
@@ -823,7 +1041,8 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         format: AudioCoreFormat = AudioCoreFormat(),
         cabi: AudioCoreCABIProviding,
         producerQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.midi.producer", qos: .userInteractive),
-        sf2LoaderQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.sf2.loader", qos: .userInitiated)
+        sf2LoaderQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.sf2.loader", qos: .userInitiated),
+        maintenanceQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.sf2.maintenance", qos: .utility)
     ) {
         guard let created = cabi.create(format: format) else {
             return nil
@@ -834,7 +1053,8 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             cabi: cabi,
             handle: created,
             producerQueue: producerQueue,
-            sf2LoaderQueue: sf2LoaderQueue
+            sf2LoaderQueue: sf2LoaderQueue,
+            maintenanceQueue: maintenanceQueue
         )
     }
 
@@ -901,10 +1121,11 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         return owner.cabi.activeCallbacks(owner.handle)
     }
 
-    /// Closes admission immediately, drains physical loader workers, control reads, completions,
-    /// RT callbacks, and `producerQueue`, and destroys `WKAudioCore` exactly once.
-    /// Safe to invoke from `sf2LoaderQueue`, `producerQueue`, or inside a completion callback
-    /// (automatically delegates waiting/destruction off-queue to avoid self-deadlock).
+    /// Closes admission immediately, stops periodic maintenance, drains physical loader workers,
+    /// maintenance workers, control reads, completions, RT callbacks, and `producerQueue`, and
+    /// destroys `WKAudioCore` exactly once.
+    /// Safe to invoke from `sf2LoaderQueue`, `producerQueue`, `maintenanceQueue`, or inside a
+    /// completion callback (automatically delegates waiting/destruction off-queue to avoid self-deadlock).
     public func teardown() {
         owner.requestTeardown()
     }
@@ -1270,7 +1491,6 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
     }
 
     /// Control-plane wrapper for `wk_core_collect_retired`.
-    /// Periodic off-RT retirement pumping is scoped to M3-3A3.
     @discardableResult
     public func collectRetiredInstrument() -> Bool {
         guard owner.beginControlRead() else {
@@ -1288,6 +1508,37 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         }
         defer { owner.endControlRead() }
         return owner.cabi.evictUnusedSamples(owner.handle)
+    }
+
+    // MARK: - Periodic Off-RT Retirement Maintenance (M3-3A3)
+
+    /// Starts or replaces the periodic off-RT retirement collection timer on `maintenanceQueue`.
+    /// Must NOT be called from `renderCallback(...)`.
+    @discardableResult
+    public func startMaintenance(config: AudioCoreMaintenanceConfig = AudioCoreMaintenanceConfig()) -> AudioCoreMaintenanceStartResult {
+        owner.startMaintenance(config: config)
+    }
+
+    /// Disables periodic maintenance and cancels the active timer outside internal locks.
+    /// Safe to call repeatedly and after teardown or epoch exhaustion.
+    public func stopMaintenance() {
+        owner.stopMaintenance()
+    }
+
+    /// Executes one bounded retirement collection and optional sample eviction cycle inline
+    /// using the same cycle-level admission lease as periodic timer ticks.
+    /// Control-plane only; prefer invoking from a background control queue rather than the main/UI thread.
+    /// Works even while periodic maintenance is stopped. Returns zero counts after teardown begins.
+    @discardableResult
+    public func runMaintenanceCycleNow(
+        maxCollections: Int = 8,
+        evictAfterCollection: Bool = true
+    ) -> AudioCoreMaintenanceCycleResult {
+        owner.executeMaintenanceCycle(
+            maxCollections: maxCollections,
+            evictAfterCollection: evictAfterCollection,
+            requiredEpoch: nil
+        )
     }
 
     /// Control-plane snapshot wrapper for `wk_core_get_sf2_metrics`.

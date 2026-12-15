@@ -41,9 +41,28 @@
 | M3-2A through M3-2D | COMPLETE / CI-VERIFIED | Public baseline 1b784ea; Audio Core run 49445627298 |
 | M3-3A1 | COMPLETE / CI-VERIFIED | Exact-head Domain Swift run 49460866934 on 54a37398; 105 tests, 0 failures; RT-safety and iOS Simulator build passed |
 | M3-3A2 | COMPLETE / CI-VERIFIED | Remediated commit `9b2732922298816c9f08409dffc38f7e19e52e72` (`StopState` + `performBeginStopOnce(fromTeardown:)`); `Domain Swift Tests` run [49486051278](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49486051278) (`success`: RT-safety, SwiftPM build/tests, iOS Simulator SDK build). *(Prior `351f46ea` passed Run `49482862242`.)* |
-| M3-3A3, M3-3B, M3-3C | NOT STARTED / NOT AUTHORIZED | Do not begin without explicit owner authorization |
+| M3-3A3 | COMPLETE / CI-VERIFIED / OWNER-ACCEPTED (2026-12-15) — INDEPENDENT REVIEW CONDITIONAL PASS | Feature branch `feat/m3-3a3-maintenance-scheduler`, exact remediated HEAD `28578bb9e6262db3ec55b823a7e8446681782b77`. `Domain Swift Tests` Run #11 (`49511719583`) on that exact SHA: SUCCESS — RT-Safety / Domain Boundary checks, Swift build & tests, and iPadOS / iOS Simulator SDK compile all passed. The earlier Run #9/#10 failures on `73c4e832` were test-compilation failures due to missing `sampleRate`/`sampleTime`; fixed test-only in `28578bb9`. Independent source review found no blocking defect. Three non-blocking test-quality gaps remain: queue-execution flag is not asserted, teardown blocking test exercises the manual cycle rather than a periodic timer tick, and dispatch-interval enum cases are not directly asserted. `main` remains unchanged at `8c58280a`. Owner formally accepted M3-3A3 on 2026-12-15. This acceptance does not authorize M3-3B/M3-3C. See `TASK_011_C_M3_3A3_IMPLEMENTATION_REPORT.md`. |
+| M3-3B, M3-3C | NOT STARTED / NOT AUTHORIZED | Do not begin without explicit owner authorization |
 
 M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.
+
+### M3-3A4 Implementation and Owner Acceptance Checkpoint
+
+- Owner explicitly authorized M3-3A4 implementation on 2026-12-15 and formally accepted it on 2026-12-15 with the non-blocking test-quality finding documented.
+- Working branch: `feat/m3-3a4-regression-safety-ci`, based on accepted M3-3A3 checkpoint `59f318e28dc703327dafbee4b5fb015e2026dc0a`; canonical `main` remains `8c58280a97ebb38e4b33eee66c92405cb6d8988a`.
+- Initial regression changes: assert C ABI collection executes on the dedicated maintenance queue; assert representative nanosecond/millisecond/seconds interval conversions; replace manual-cycle teardown coverage with a real periodic-timer collection/eviction teardown race.
+- Added an internal test-only queue-identity accessor; production render callback and C++ / C ABI remain unchanged.
+- Independent audit: CONDITIONAL PASS; no blocking source defect found. Verified render callback unchanged, no C++ / C ABI changes, maintenance queue identity assertion, interval conversion boundaries, and timer-driven teardown lifetime lease.
+- Non-blocking finding A4-01: the timer-driven teardown test should synchronize on `teardownObserverForTest`'s `.enteredTearingDown` event before asserting maintenance admission rejection. This is a test-determinism follow-up, not a demonstrated production defect.
+- Formal owner acceptance: 2026-12-15 — “I formally accept M3-3A4 with the non-blocking test-quality finding documented.” Status: OWNER-ACCEPTED with A4-01 retained as a documented non-blocking follow-up.
+- Status: IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED on exact tested implementation/workflow commit `9525994217f97df730e40bcf32285c238cdb9221`. Documentation-only commits followed; CI evidence remains bound to the tested implementation/workflow commit above. `Domain Swift Tests` Run #13 (ID `49548415677`) completed SUCCESS using `macos-15-intel`; RT-Safety / Domain Boundary checks, Swift build/tests, and iPadOS / iOS Simulator SDK compile all passed. The earlier `macos-latest` attempts were cancelled before any steps ran (runner allocation; not code failures). No merge to `main`; PR #1 remains draft and unmerged. M3-3B/M3-3C remain NOT STARTED / NOT AUTHORIZED and require separate explicit owner authorization.
+
+### M3-3A3 Independent Review Checkpoint
+
+- Exact branch HEAD `28578bb9e6262db3ec55b823a7e8446681782b77` passed `Domain Swift Tests` Run #11 (`49511719583`): RT-Safety / Domain Boundary static checks, Swift build/tests, and iPadOS / iOS Simulator SDK compile all succeeded.
+- Independent source review: no blocking defect found in maintenance scheduling, timer lifecycle, epoch rejection, worker/control-read lifetime leasing, teardown coordination, or render-callback isolation.
+- Non-blocking test-quality follow-ups: assert the fake C ABI maintenance-queue execution flag; add periodic-timer-driven teardown coverage (current blocking test uses the shared manual-cycle executor); directly assert representative `DispatchTimeInterval` conversion cases.
+- Status: COMPLETE / CI-VERIFIED / OWNER-ACCEPTED (2026-12-15); independent source review remains CONDITIONAL PASS with the three non-blocking test-quality follow-ups listed above. This is not a merge. `main` remains at `8c58280a97ebb38e4b33eee66c92405cb6d8988a`. M3-3B/M3-3C remain NOT STARTED / NOT AUTHORIZED.
 
 ## TASK 012 — Live Patch, Recall, Mixer, and Integration Work
 

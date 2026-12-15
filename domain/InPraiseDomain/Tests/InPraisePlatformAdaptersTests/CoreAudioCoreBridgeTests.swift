@@ -1827,3 +1827,448 @@ final class CoreAudioCoreBridgeAsyncSf2Tests: XCTestCase {
         }
     }
 }
+
+final class CoreAudioCoreBridgeMaintenanceTests: XCTestCase {
+    private final class MaintenanceFakeCABI: AudioCoreCABIProviding {
+        private var nextAddress = 0xC000
+        let lock = NSLock()
+        var retiredRemaining = 0
+        var collectCallCount = 0
+        var collectSuccessCount = 0
+        var evictCallCount = 0
+        var evictReturnValue = 2
+        var destroyCount = 0
+        var renderCount = 0
+        var collectExecutedOnMaintenanceQueue = false
+        var onCollectQueueCheck: (() -> Bool)?
+        var onCollectEntered: ((Int) -> Bool)?
+        var onEvictEntered: ((Int) -> Int)?
+        var onDestroyEntered: (() -> Void)?
+
+        func create(format: AudioCoreFormat) -> AudioCoreOpaqueHandle? {
+            lock.lock()
+            defer { lock.unlock() }
+            nextAddress += 16
+            return OpaquePointer(bitPattern: nextAddress)
+        }
+
+        func destroy(_ handle: AudioCoreOpaqueHandle) {
+            onDestroyEntered?()
+            lock.lock()
+            destroyCount += 1
+            lock.unlock()
+        }
+
+        func atomicsLockFree(_ handle: AudioCoreOpaqueHandle) -> Bool { true }
+        func prepare(_ handle: AudioCoreOpaqueHandle, format: AudioCoreFormat) -> Bool { true }
+        func beginSession(_ handle: AudioCoreOpaqueHandle) -> UInt64 { 1 }
+        func beginStop(_ handle: AudioCoreOpaqueHandle) {}
+        func enterCallback(_ handle: AudioCoreOpaqueHandle, expectedGeneration: UInt64) -> Bool { true }
+        func leaveCallback(_ handle: AudioCoreOpaqueHandle) {}
+        func activeCallbacks(_ handle: AudioCoreOpaqueHandle) -> UInt32 { 0 }
+        func enqueueMidi(_ handle: AudioCoreOpaqueHandle, event: AudioCoreMidiWireEvent) -> Bool { true }
+        func enqueueArpCommand(_ handle: AudioCoreOpaqueHandle, command: AudioCoreArpCommand) -> Bool { true }
+        func popDispatchedMidi(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMidiWireEvent? { nil }
+        func render(_ handle: AudioCoreOpaqueHandle, buffer: AudioCoreRenderBuffer, renderDurationNs: UInt64, hostDiscontinuity: Bool) {
+            lock.lock()
+            renderCount += 1
+            lock.unlock()
+        }
+        func resetMetrics(_ handle: AudioCoreOpaqueHandle) {}
+        func getMetrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMetrics { AudioCoreMetrics() }
+
+        func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool {
+            lock.lock()
+            collectCallCount += 1
+            let callIndex = collectCallCount
+            let hook = onCollectEntered
+            let queueCheck = onCollectQueueCheck
+            let result: Bool
+            if hook == nil {
+                if retiredRemaining > 0 {
+                    retiredRemaining -= 1
+                    collectSuccessCount += 1
+                    result = true
+                } else {
+                    result = false
+                }
+            } else {
+                result = false
+            }
+            lock.unlock()
+
+            if let queueCheck {
+                let executedOnMaintenanceQueue = queueCheck()
+                lock.lock()
+                collectExecutedOnMaintenanceQueue = executedOnMaintenanceQueue
+                lock.unlock()
+            }
+
+            if let hook {
+                let ok = hook(callIndex)
+                if ok {
+                    lock.lock()
+                    collectSuccessCount += 1
+                    lock.unlock()
+                }
+                return ok
+            }
+            return result
+        }
+
+        func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int {
+            lock.lock()
+            evictCallCount += 1
+            let callIndex = evictCallCount
+            let hook = onEvictEntered
+            let defaultReturn = evictReturnValue
+            lock.unlock()
+            if let hook {
+                return hook(callIndex)
+            }
+            return defaultReturn
+        }
+    }
+
+    func testConfigValidationAndOverflowSafeDispatchInterval() {
+        XCTAssertEqual(
+            AudioCoreMaintenanceConfig(intervalSeconds: 0.1).dispatchInterval(),
+            .nanoseconds(100_000_000)
+        )
+        XCTAssertEqual(
+            AudioCoreMaintenanceConfig(intervalSeconds: 1.5).dispatchInterval(),
+            .milliseconds(1_500)
+        )
+        XCTAssertEqual(
+            AudioCoreMaintenanceConfig(intervalSeconds: 0.0000000001).dispatchInterval(),
+            .nanoseconds(1)
+        )
+        XCTAssertEqual(
+            AudioCoreMaintenanceConfig(intervalSeconds: 1_000_000_000).dispatchInterval(),
+            .seconds(1_000_000_000)
+        )
+
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: 0).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: -0.1).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: .nan).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: .infinity).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: -.infinity).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: 0.1, maxCollectionsPerCycle: 0).isValid)
+        XCTAssertFalse(AudioCoreMaintenanceConfig(intervalSeconds: 0.1, maxCollectionsPerCycle: -5).isValid)
+
+        let tiny = AudioCoreMaintenanceConfig(intervalSeconds: .leastNonzeroMagnitude)
+        XCTAssertTrue(tiny.isValid)
+        let huge = AudioCoreMaintenanceConfig(intervalSeconds: .greatestFiniteMagnitude)
+        XCTAssertTrue(huge.isValid)
+
+        let cabi = MaintenanceFakeCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        defer { bridge.teardown() }
+        XCTAssertEqual(bridge.startMaintenance(config: AudioCoreMaintenanceConfig(intervalSeconds: 0)), .rejectedInvalidConfig)
+        XCTAssertEqual(bridge.startMaintenance(config: AudioCoreMaintenanceConfig(intervalSeconds: .nan)), .rejectedInvalidConfig)
+        XCTAssertEqual(bridge.startMaintenance(config: tiny), .started)
+        bridge.stopMaintenance()
+        XCTAssertEqual(bridge.startMaintenance(config: huge), .started)
+        bridge.stopMaintenance()
+    }
+
+    func testPeriodicMaintenanceCollectsAndEvictsOnMaintenanceQueue() {
+        let cabi = MaintenanceFakeCABI()
+        cabi.retiredRemaining = 2
+        cabi.evictReturnValue = 3
+        let collectedDone = DispatchSemaphore(value: 0)
+        let evictDone = DispatchSemaphore(value: 0)
+
+        cabi.onCollectEntered = { callIndex in
+            if callIndex <= 2 {
+                if callIndex == 2 {
+                    collectedDone.signal()
+                }
+                return true
+            }
+            return false
+        }
+        cabi.onEvictEntered = { _ in
+            evictDone.signal()
+            return 3
+        }
+
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        defer { bridge.teardown() }
+
+        cabi.onCollectQueueCheck = { [weak bridge] in
+            bridge?.isOnMaintenanceQueueForTest ?? false
+        }
+        let config = AudioCoreMaintenanceConfig(intervalSeconds: 0.01, maxCollectionsPerCycle: 8, evictAfterCollection: true)
+        XCTAssertEqual(bridge.startMaintenance(config: config), .started)
+        XCTAssertEqual(collectedDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(evictDone.wait(timeout: .now() + 2.0), .success)
+        bridge.stopMaintenance()
+
+        cabi.lock.lock()
+        let collected = cabi.collectSuccessCount
+        let evicted = cabi.evictCallCount
+        cabi.lock.unlock()
+        XCTAssertGreaterThanOrEqual(collected, 2)
+        XCTAssertGreaterThanOrEqual(evicted, 1)
+        cabi.lock.lock()
+        let executedOnMaintenanceQueue = cabi.collectExecutedOnMaintenanceQueue
+        cabi.lock.unlock()
+        XCTAssertTrue(executedOnMaintenanceQueue, "C ABI collection must execute on the dedicated maintenance queue")
+    }
+
+    func testPerCycleBoundAndConditionalEviction() {
+        let cabi = MaintenanceFakeCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        defer { bridge.teardown() }
+
+        // 1. Cap stops collection at maxCollectionsPerCycle even when more retired items exist.
+        cabi.retiredRemaining = 10
+        cabi.evictReturnValue = 4
+        let capped = bridge.runMaintenanceCycleNow(maxCollections: 3, evictAfterCollection: true)
+        XCTAssertEqual(capped, AudioCoreMaintenanceCycleResult(collectedCount: 3, evictedSampleCount: 4))
+        XCTAssertEqual(cabi.evictCallCount, 1)
+        XCTAssertEqual(cabi.retiredRemaining, 7)
+
+        // 2. Eviction skipped when evictAfterCollection is false.
+        let noEvict = bridge.runMaintenanceCycleNow(maxCollections: 2, evictAfterCollection: false)
+        XCTAssertEqual(noEvict, AudioCoreMaintenanceCycleResult(collectedCount: 2, evictedSampleCount: 0))
+        XCTAssertEqual(cabi.evictCallCount, 1)
+
+        // 3. Eviction skipped when nothing was collected.
+        cabi.retiredRemaining = 0
+        let empty = bridge.runMaintenanceCycleNow(maxCollections: 4, evictAfterCollection: true)
+        XCTAssertEqual(empty, AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0))
+        XCTAssertEqual(cabi.evictCallCount, 1)
+    }
+
+    func testRenderCallbackDoesNotTriggerMaintenance() {
+        let cabi = MaintenanceFakeCABI()
+        cabi.retiredRemaining = 5
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        defer { bridge.teardown() }
+
+        var left = [Float](repeating: 0, count: 64)
+        var right = [Float](repeating: 0, count: 64)
+        let ok = left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                bridge.renderCallback(
+                    expectedGeneration: 1,
+                    buffer: AudioCoreRenderBuffer(
+                        left: lPtr.baseAddress!,
+                        right: rPtr.baseAddress!,
+                        frameCount: 64,
+                        sampleRate: 48_000,
+                        sampleTime: 0
+                    )
+                )
+            }
+        }
+        XCTAssertTrue(ok)
+        XCTAssertEqual(cabi.renderCount, 1)
+        XCTAssertEqual(cabi.collectCallCount, 0)
+        XCTAssertEqual(cabi.evictCallCount, 0)
+    }
+
+    func testWeakOwnerCapturePreventsRetainCycleOnDeinit() {
+        let cabi = MaintenanceFakeCABI()
+        let destroyed = DispatchSemaphore(value: 0)
+        cabi.onDestroyEntered = { destroyed.signal() }
+
+        weak var weakBridge: CoreAudioCoreBridge?
+        do {
+            let bridge = CoreAudioCoreBridge(cabi: cabi)
+            XCTAssertNotNil(bridge)
+            weakBridge = bridge
+            let cfg = AudioCoreMaintenanceConfig(intervalSeconds: 0.02, maxCollectionsPerCycle: 4, evictAfterCollection: true)
+            XCTAssertEqual(bridge?.startMaintenance(config: cfg), .started)
+        }
+
+        XCTAssertNil(weakBridge)
+        XCTAssertEqual(destroyed.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+
+    func testTeardownWaitsForPeriodicTimerCollectionAndEvictionCycle() {
+        let cabi = MaintenanceFakeCABI()
+        let collectEntered = DispatchSemaphore(value: 0)
+        let releaseCollect = DispatchSemaphore(value: 0)
+        let evictEntered = DispatchSemaphore(value: 0)
+        let releaseEvict = DispatchSemaphore(value: 0)
+        let destroyEntered = DispatchSemaphore(value: 0)
+        defer {
+            releaseCollect.signal()
+            releaseEvict.signal()
+        }
+
+        cabi.onCollectEntered = { callIndex in
+            if callIndex == 1 {
+                collectEntered.signal()
+                releaseCollect.wait()
+                return true
+            }
+            return false
+        }
+        cabi.onEvictEntered = { _ in
+            evictEntered.signal()
+            releaseEvict.wait()
+            return 2
+        }
+        cabi.onDestroyEntered = {
+            destroyEntered.signal()
+        }
+
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+
+        let teardownDone = DispatchSemaphore(value: 0)
+        let config = AudioCoreMaintenanceConfig(
+            intervalSeconds: 0.01,
+            maxCollectionsPerCycle: 4,
+            evictAfterCollection: true
+        )
+        XCTAssertEqual(bridge.startMaintenance(config: config), .started)
+        XCTAssertEqual(collectEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(bridge.activeMaintenanceWorkerCountForTest, 1)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.teardown()
+            teardownDone.signal()
+        }
+
+        // Teardown must wait for the actual timer-driven worker, not merely a manual cycle.
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 0.08), .timedOut)
+        XCTAssertEqual(
+            bridge.runMaintenanceCycleNow(maxCollections: 4, evictAfterCollection: true),
+            AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0)
+        )
+        XCTAssertEqual(bridge.startMaintenance(), .rejectedTeardown)
+
+        // The timer worker retains its lease through both collection and eviction.
+        releaseCollect.signal()
+        XCTAssertEqual(evictEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 0.08), .timedOut)
+
+        releaseEvict.signal()
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(teardownDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(bridge.activeMaintenanceWorkerCountForTest, 0)
+        XCTAssertEqual(cabi.collectSuccessCount, 1)
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+
+    func testTeardownFromMaintenanceQueueDoesNotDeadlock() {
+        let cabi = MaintenanceFakeCABI()
+        let destroyed = DispatchSemaphore(value: 0)
+        let queueBlockReturned = DispatchSemaphore(value: 0)
+        cabi.onDestroyEntered = { destroyed.signal() }
+
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+
+        bridge.runOnMaintenanceQueueForTest {
+            bridge.teardown()
+            queueBlockReturned.signal()
+        }
+
+        XCTAssertEqual(queueBlockReturned.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(destroyed.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+
+    func testEpochExhaustionAndStaleTimerEventRejection() {
+        let cabi = MaintenanceFakeCABI()
+        cabi.retiredRemaining = 4
+        cabi.evictReturnValue = 1
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+
+        let cfg = AudioCoreMaintenanceConfig(intervalSeconds: 10.0, maxCollectionsPerCycle: 2, evictAfterCollection: true)
+
+        // Start epoch 1, then replace with epoch 2; epoch 1 event must be rejected.
+        XCTAssertEqual(bridge.startMaintenance(config: cfg), .started)
+        let epoch1 = bridge.maintenanceEpochForTest
+        XCTAssertEqual(bridge.startMaintenance(config: cfg), .started)
+        let epoch2 = bridge.maintenanceEpochForTest
+        XCTAssertEqual(epoch2, epoch1 + 1)
+
+        let staleReplaced = bridge.runScheduledMaintenanceEventForTest(expectedEpoch: epoch1, config: cfg)
+        XCTAssertEqual(staleReplaced, AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0))
+        XCTAssertEqual(cabi.collectCallCount, 0)
+
+        // Active epoch 2 executes normally.
+        let valid = bridge.runScheduledMaintenanceEventForTest(expectedEpoch: epoch2, config: cfg)
+        XCTAssertEqual(valid, AudioCoreMaintenanceCycleResult(collectedCount: 2, evictedSampleCount: 1))
+
+        // After stopMaintenance(), even epoch 2 is rejected as stale.
+        bridge.stopMaintenance()
+        let staleStopped = bridge.runScheduledMaintenanceEventForTest(expectedEpoch: epoch2, config: cfg)
+        XCTAssertEqual(staleStopped, AudioCoreMaintenanceCycleResult(collectedCount: 0, evictedSampleCount: 0))
+
+        // Transition UInt64.max - 1 -> UInt64.max succeeds once, then next start rejects cleanly.
+        bridge.setMaintenanceEpochForTest(UInt64.max - 1)
+        XCTAssertEqual(bridge.startMaintenance(config: cfg), .started)
+        XCTAssertEqual(bridge.maintenanceEpochForTest, UInt64.max)
+        XCTAssertTrue(bridge.isMaintenanceEnabledForTest)
+
+        XCTAssertEqual(bridge.startMaintenance(config: cfg), .rejectedEpochExhausted)
+        XCTAssertEqual(bridge.maintenanceEpochForTest, UInt64.max)
+
+        // stopMaintenance() and teardown() must both succeed at UInt64.max without overflowing.
+        bridge.stopMaintenance()
+        XCTAssertFalse(bridge.isMaintenanceEnabledForTest)
+        XCTAssertEqual(bridge.maintenanceEpochForTest, UInt64.max)
+        bridge.teardown()
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+
+    func testConcurrentStartStopAndTeardownRaces() {
+        let cabi = MaintenanceFakeCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+
+        let group = DispatchGroup()
+        let cfg = AudioCoreMaintenanceConfig(intervalSeconds: 0.005, maxCollectionsPerCycle: 2, evictAfterCollection: true)
+        for i in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                if i % 3 == 0 {
+                    _ = bridge.startMaintenance(config: cfg)
+                } else if i % 3 == 1 {
+                    bridge.stopMaintenance()
+                } else {
+                    _ = bridge.runMaintenanceCycleNow(maxCollections: 1, evictAfterCollection: true)
+                }
+                group.leave()
+            }
+        }
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.teardown()
+            group.leave()
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 3.0), .success)
+        bridge.teardown()
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+}
