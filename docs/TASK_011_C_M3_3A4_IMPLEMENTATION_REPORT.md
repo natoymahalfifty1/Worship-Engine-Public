@@ -1,6 +1,8 @@
 # TASK 011-C M3-3A4 — Regression Tests, RT-Safety Audit, and Hosted macOS CI
 
 **Status:** `IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED`  
+**Tested implementation/workflow commit:** `9525994217f97df730e40bcf32285c238cdb9221`  
+**Current branch HEAD after documentation-only commits:** `81223b0205ab149512e9af8c019c8400c1dc6e84`  
 **Canonical Repository:** `natoymahalfifty1/Worship-Engine-Public`  
 **Working Branch:** `feat/m3-3a4-regression-safety-ci`  
 **Base Checkpoint:** `59f318e28dc703327dafbee4b5fb015e2026dc0a` (M3-3A3 owner-accepted feature checkpoint)  
@@ -40,7 +42,7 @@ Added direct `DispatchTimeInterval` assertions for:
 ### 2.4 Production boundary
 - The only production-source addition is an internal test-only queue identity accessor.
 - The render callback body is unchanged.
-- No C++ files, C ABI declarations, or workflow files were changed in this implementation pass.
+- No C++ files or C ABI declarations were changed. The workflow runner was subsequently changed from `macos-latest` to `macos-15-intel` in commit `9525994217f97df730e40bcf32285c238cdb9221`, which is the exact commit tested by Run #13.
 
 ## 3. Current Verification State
 
