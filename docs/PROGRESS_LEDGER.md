@@ -12,7 +12,8 @@
 
 ## Current Verified Checkpoint
 
-- **Current main commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
+- **Current main HEAD:** ffbfc69b49fb394858967a107c4f4b3cac55e305 (documentation-only tip; same file tree as the preceding documentation checkpoint).
+- **M3-3A1 source/test commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
 - **M3-3A1 exact-head macOS CI:** PASS — [Domain Swift Tests run 49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934), on the exact current source commit.
   - RT-Safety and Domain Boundary Static Checks: SUCCESS.
   - Swift package tests: **105 tests, 0 failures**.
@@ -20,7 +21,15 @@
   - Overall workflow: COMPLETED / SUCCESS.
 - **Audio Core C++17 CI:** PASS at the unchanged C++ baseline 1b784ea89c569c539ff8978ce2ed2b7ef2431501 — [run 49445627298](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49445627298).
 - **Known non-fatal compiler warning:** CoreMIDIEventOutput.swift:111 compares a non-optional MIDIEventPacket pointer to nil. The warning did not fail the M3-3A1 Swift tests or iOS Simulator build; track separately for cleanup.
-- **M3-3A1 result:** COMPLETE / CI-VERIFIED on exact commit 54a37398d545c3841224ec6a04bff406a56b465c.
+- **M3-3A1 result:** COMPLETE / CI-VERIFIED on exact source/test commit 54a37398d545c3841224ec6a04bff406a56b465c.
+
+## Source Reconciliation Against the Final Reviewed M3-3A1 Checkpoint
+
+- Compared the public source tree with private reviewed checkpoint 30722ad1ecbcaa02510aafcb064fc9b47d6f6777.
+- All **97** reviewed project source/test file paths are present in public main; **94** file blobs are byte-for-byte identical.
+- The three intentional public differences are: `SwiftConsumerSmoke.swift` retains the more extensive public integration assertions; `ToneParamsModels.swift` and `ArpeggiatorModels.swift` retain sanitized comments without private Smali/source-evidence references.
+- Public main also retains two additional domain test files (`LivePatchAndRecallTests.swift` and `ModWheelControlsTests.swift`).
+- No reviewed project source/test path is missing from the public repository. Private-only analysis material and non-public audit evidence were not copied.
 
 ## TASK 011-C — SoundFont Loader & Sample Ownership
 

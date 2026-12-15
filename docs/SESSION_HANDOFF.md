@@ -28,7 +28,8 @@
 
 ## D. Current Verified Checkpoint
 
-- **Source/test commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
+- **Current main HEAD:** ffbfc69b49fb394858967a107c4f4b3cac55e305 (documentation-only tip).
+- **M3-3A1 source/test commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
 - **CI workflow:** Domain Swift Tests, run [49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934).
 - **RT-Safety and Domain Boundary Static Checks:** SUCCESS.
 - **Swift tests:** 105 executed, 0 failures.
