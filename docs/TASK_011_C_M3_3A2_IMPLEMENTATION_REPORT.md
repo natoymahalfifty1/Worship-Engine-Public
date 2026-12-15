@@ -4,7 +4,9 @@
 - **Repository:** `natoymahalfifty1/Worship-Engine-Public`
 - **Branch:** `main`
 - **Starting HEAD:** `d95850d75dad2933af268249ee29d7643f2d4eb7` (M3-3A1 source/test checkpoint `54a37398d545c3841224ec6a04bff406a56b465c`)
-- **Status:** **`IMPLEMENTED — PENDING HOSTED MACOS SWIFT CI`** (`swift`, `py -3`, and Xcode unavailable on local Windows host; exact-head CI will run automatically on push to `main`).
+- **Source/Test Commit:** `351f46ea38fdaf37e93c568a97c4a0f545ba3545`
+- **Status:** **`COMPLETE / CI-VERIFIED`** — hosted macOS `Domain Swift Tests` Run [`49482862242`](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49482862242) (`swift-domain-tests-macos`, job `152330400197`, runner `GitHub Actions 1000000431`) **`completed / success`** across all substantive steps (RT-Safety & Domain Boundary Static Checks, SwiftPM build & tests, iPadOS/iOS Simulator SDK build).
+- **Note:** Raw stdout logs (individual test totals / warnings) require authenticated GitHub UI access (`403 Forbidden` unauthenticated). No local Swift/Xcode/Python toolchain was executed on Windows.
 - **Scope:** M3-3A2 only. C++ C ABI unchanged. No private repository accessed.
 
 ---

@@ -40,7 +40,7 @@
 | M3-0 through M3-1E | COMPLETE / CI-VERIFIED | Public main checkpoint 3792c281; run 49433296290 |
 | M3-2A through M3-2D | COMPLETE / CI-VERIFIED | Public baseline 1b784ea; Audio Core run 49445627298 |
 | M3-3A1 | COMPLETE / CI-VERIFIED | Exact-head Domain Swift run 49460866934 on 54a37398; 105 tests, 0 failures; RT-safety and iOS Simulator build passed |
-| M3-3A2 | IMPLEMENTED — PENDING HOSTED MACOS CI | Async `sf2LoaderQueue`, `CoreHandleOwner`, 3 orthogonal counters, all 7 control ops guarded, all 7 producers enqueued under `stateLock`, 6 deterministic tests (`docs/TASK_011_C_M3_3A2_IMPLEMENTATION_REPORT.md`). Owner authorized. |
+| M3-3A2 | COMPLETE / CI-VERIFIED | Source/test commit `351f46ea38fdaf37e93c568a97c4a0f545ba3545`; `Domain Swift Tests` run [49482862242](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49482862242) (`success`: RT-safety, SwiftPM build/tests, iOS Simulator SDK build). Async `sf2LoaderQueue`, `CoreHandleOwner`, 3 orthogonal counters, all 7 control ops guarded, all 7 producers enqueued under `stateLock`, 6 deterministic tests (`docs/TASK_011_C_M3_3A2_IMPLEMENTATION_REPORT.md`). |
 | M3-3A3, M3-3B, M3-3C | NOT STARTED / NOT AUTHORIZED | Do not begin without explicit owner authorization |
 
 M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.
