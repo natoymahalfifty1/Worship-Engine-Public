@@ -1,0 +1,77 @@
+# TASK 011-C M3-3A3 — Implementation Report
+
+**Status:** `IMPLEMENTED — PENDING HOSTED MACOS CI`  
+**Canonical Repository:** `natoymahalfifty1/Worship-Engine-Public`  
+**Branch:** `feat/m3-3a3-maintenance-scheduler`  
+**Baseline `main` HEAD:** `8c58280a97ebb38e4b33eee66c92405cb6d8988a`  
+**Date:** 2026-12-15
+
+## 1. Objective & Scope
+
+Implement periodic, off-real-time SF2 retirement collection and unused sample eviction (`M3-3A3`) in the Swift platform adapter (`CoreAudioCoreBridge.swift`), with zero C++ or C ABI changes and zero modifications to `renderCallback(...)`.
+
+### Modified / Added Files
+
+1. `domain/InPraiseDomain/Sources/InPraisePlatformAdapters/CoreAudioCoreBridge.swift`
+2. `domain/InPraiseDomain/Tests/InPraisePlatformAdaptersTests/CoreAudioCoreBridgeTests.swift`
+3. `docs/TASK_011_C_M3_3A3_IMPLEMENTATION_REPORT.md`
+4. `docs/PROGRESS_LEDGER.md`
+5. `docs/SESSION_HANDOFF.md`
+
+## 2. Implemented Architecture
+
+### Public Types
+
+- `AudioCoreMaintenanceConfig: Equatable, Sendable`
+  - `intervalSeconds: TimeInterval = 0.100`
+  - `maxCollectionsPerCycle: Int = 8`
+  - `evictAfterCollection: Bool = true`
+  - `isValid`: requires finite positive `intervalSeconds` and `maxCollectionsPerCycle >= 1`.
+  - `dispatchInterval() -> DispatchTimeInterval?`: overflow-safe conversion that clamps extreme finite inputs (`>= 1_000_000_000 s` → `.seconds(1_000_000_000)`), uses `.milliseconds` for `>= 1.0 s`, and `.nanoseconds(max(1, ...))` for sub-second intervals so it never traps, overflows internal `Int64` nanosecond math, or produces a zero interval.
+- `AudioCoreMaintenanceCycleResult: Equatable, Sendable`
+  - `collectedCount: Int`
+  - `evictedSampleCount: Int`
+- `AudioCoreMaintenanceStartResult: Equatable, Sendable`
+  - `.started`, `.rejectedInvalidConfig`, `.rejectedTeardown`, `.rejectedEpochExhausted`
+
+### `CoreHandleOwner` Ownership & Timer Lifecycle
+
+- Dedicated serial `maintenanceQueue` (`qos: .utility`) with `maintenanceQueueKey` (`DispatchSpecificKey<UInt8>`) and `isOnMaintenanceQueue`.
+- `maintenanceTimer: DispatchSourceTimer?`, `maintenanceEnabled: Bool`, checked `maintenanceEpoch: UInt64`, and `activeMaintenanceWorkers: Int`.
+- Weak owner capture (`[weak self]`) inside the `DispatchSourceTimer` event handler prevents retain cycles.
+- **Exactly-once resume / cancel:** `startMaintenance(config:)` creates, configures, stores, and calls `timer.resume()` inside `stateLock` immediately after `setEventHandler`, ensuring no racing `stopMaintenance()` or `requestTeardown()` can cancel an unresumed timer on Darwin. Detached timers are cancelled outside `stateLock`.
+- **Checked epoch exhaustion:** `startMaintenance(config:)` guards `maintenanceEpoch < UInt64.max` before incrementing. Both `stopMaintenance()` and `requestTeardown()` succeed even at `UInt64.max` without incrementing `maintenanceEpoch`.
+
+### Cycle-Level Lifetime Lease
+
+- Both periodic timer ticks and manual `runMaintenanceCycleNow(maxCollections:evictAfterCollection:)` share `executeMaintenanceCycle(...)`.
+- Under `stateLock`, an admitted cycle atomically increments `activeMaintenanceWorkers += 1` and `activeControlReads += 1`.
+- Periodic ticks also verify `maintenanceEnabled && maintenanceEpoch == expectedEpoch` to reject stale timer events after stop or replacement.
+- The cycle invokes `cabi.collectRetired(handle)` up to `maxCollections` times (stopping early on `false`) and invokes `cabi.evictUnusedSamples(handle)` only when `evictAfterCollection && collected > 0`. It never calls the public bridge wrappers inside the cycle.
+- Both counters are decremented together in `defer` under `stateLock` followed by `wakeDestroyerIfQuiescentLocked()`. Zero C ABI calls occur after lease release.
+- `wakeDestroyerIfQuiescentLocked()` and `runDestroy()` both wait until `activeMaintenanceWorkers == 0`.
+- `requestTeardown()` includes `isOnMaintenanceQueue` in `unsafeToWait`, delegating destruction off-queue to prevent self-deadlock.
+
+### Real-Time Safety
+
+- `renderCallback(...)` is completely unchanged (still accesses immutable `cabi`/`handle` directly on `CoreAudioCoreBridge`).
+- Zero C++ or `inpraise_audio_core.h` changes.
+
+## 3. Deterministic Test Coverage (`CoreAudioCoreBridgeMaintenanceTests`)
+
+Added to `CoreAudioCoreBridgeTests.swift`:
+
+1. `testConfigValidationAndOverflowSafeDispatchInterval` — invalid configs (`0`, negative, `NaN`, `±inf`, `maxCollectionsPerCycle < 1`) and extreme finite values (`Double.leastNonzeroMagnitude`, `Double.greatestFiniteMagnitude`).
+2. `testPeriodicMaintenanceCollectsAndEvictsOnMaintenanceQueue` — periodic timer fires, collects retired items, and invokes eviction.
+3. `testPerCycleBoundAndConditionalEviction` — cap enforcement, `evictAfterCollection: false`, and zero-collection skip.
+4. `testRenderCallbackDoesNotTriggerMaintenance` — RT render callback leaves maintenance untouched.
+5. `testWeakOwnerCapturePreventsRetainCycleOnDeinit` — bridge deallocation with active timer destroys handle exactly once.
+6. `testTeardownWaitsForBlockedCollectionAndEvictionCycle` — teardown waits through both blocked `collectRetired` and blocked `evictUnusedSamples`, and post-teardown admission returns zeros / `.rejectedTeardown`.
+7. `testTeardownFromMaintenanceQueueDoesNotDeadlock` — off-queue delegation from `maintenanceQueue` destroys exactly once.
+8. `testEpochExhaustionAndStaleTimerEventRejection` — stale epoch rejection after replacement/stop, `UInt64.max - 1 -> UInt64.max` transition, `.rejectedEpochExhausted`, and safe `stopMaintenance()` / `teardown()` at `UInt64.max`.
+9. `testConcurrentStartStopAndTeardownRaces` — concurrent `startMaintenance`, `stopMaintenance`, `runMaintenanceCycleNow`, and `teardown` converge to exactly one `destroy`.
+
+## 4. Validation Status
+
+- **Local Windows environment:** `swift`, `py -3`, `gh`, and Xcode are unavailable locally; no local Swift compilation or test execution was performed.
+- **Hosted macOS CI:** Pending push and workflow execution check on `feat/m3-3a3-maintenance-scheduler`. Do not mark `CI-VERIFIED` until `Domain Swift Tests` completes with `success` on the exact commit.

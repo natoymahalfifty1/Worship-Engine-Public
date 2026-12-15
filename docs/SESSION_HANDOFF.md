@@ -37,7 +37,8 @@
 - **Overall exact-head macOS CI:** COMPLETED / SUCCESS.
 - **M3-3A1:** COMPLETE / CI-VERIFIED.
 - **TASK 011-C M3-3A2:** COMPLETE / CI-VERIFIED on `9b2732922298816c9f08409dffc38f7e19e52e72` (shared `StopState` + `performBeginStopOnce(fromTeardown:)`; `Domain Swift Tests` run [49486051278](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49486051278) `success`; prior `351f46ea` passed Run `49482862242`).
-- **TASK 011-C M3-3A3, M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
+- **TASK 011-C M3-3A3:** IMPLEMENTED — PENDING HOSTED MACOS CI on branch `feat/m3-3a3-maintenance-scheduler` (from `8c58280a97ebb38e4b33eee66c92405cb6d8988a`). Dedicated `maintenanceQueue`, weak-captured `DispatchSourceTimer`, cycle-level admission lease (`activeMaintenanceWorkers` + `activeControlReads`), checked `maintenanceEpoch` exhaustion, and 9 deterministic tests (`CoreAudioCoreBridgeMaintenanceTests`). See `docs/TASK_011_C_M3_3A3_IMPLEMENTATION_REPORT.md`.
+- **TASK 011-C M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
 
 ## E. M3-3A1 Scope Completed
 
@@ -54,8 +55,8 @@ The successful iOS Simulator build emitted a non-fatal warning at CoreMIDIEventO
 
 ## G. Immediate Next Action
 
-- Resume from public `main` after reviewing M3-3A2 (`351f46ea38fdaf37e93c568a97c4a0f545ba3545`, Run `49482862242`).
-- Do not start M3-3A3 or another later milestone until the owner explicitly authorizes it.
+- Validate M3-3A3 on branch `feat/m3-3a3-maintenance-scheduler` via hosted macOS `Domain Swift Tests` CI before any merge or closure.
+- Do not start M3-3B or M3-3C until the owner explicitly authorizes them.
 - Continue to keep physical iPad performance, thermal, and hardware MIDI gates distinct from simulator CI.
 
 ## H. New Session Instruction
