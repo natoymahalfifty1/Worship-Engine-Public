@@ -1,6 +1,6 @@
 # TASK 011-C M3-3A4 — Regression Tests, RT-Safety Audit, and Hosted macOS CI
 
-**Status:** `IMPLEMENTATION IN PROGRESS / HOSTED CI PENDING`  
+**Status:** `IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED`  
 **Canonical Repository:** `natoymahalfifty1/Worship-Engine-Public`  
 **Working Branch:** `feat/m3-3a4-regression-safety-ci`  
 **Base Checkpoint:** `59f318e28dc703327dafbee4b5fb015e2026dc0a` (M3-3A3 owner-accepted feature checkpoint)  
@@ -47,12 +47,16 @@ Added direct `DispatchTimeInterval` assertions for:
 - GitHub branch created from the accepted M3-3A3 checkpoint.
 - Source and regression-test updates committed to the working branch.
 - Documentation checkpoint recorded in `PROGRESS_LEDGER.md` and `SESSION_HANDOFF.md`.
-- Hosted macOS CI has not yet been run for the M3-3A4 head.
+- Exact-head hosted macOS CI: PASS — [Domain Swift Tests Run #13 (49548415677)](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49548415677), commit `9525994217f97df730e40bcf32285c238cdb9221`, runner `macos-15-intel`.
+- RT-Safety and Domain Boundary Static Checks: SUCCESS.
+- Swift build and tests: SUCCESS.
+- iPadOS / iOS Simulator SDK compile: SUCCESS.
+- Earlier `macos-latest` attempts were cancelled before any steps executed due to runner allocation; they were not source/test failures.
 - Local macOS execution is not claimed.
 
 ## 4. Required CI Gate
 
-The exact final M3-3A4 commit must pass all steps in `Domain Swift Tests`:
+The exact final M3-3A4 commit passed all steps in `Domain Swift Tests`:
 1. RT-Safety and Domain Boundary Static Checks (`python3 scripts/check_rt_safety.py`).
 2. Swift build and tests (`swift test --verbose`).
 3. iPadOS / iOS Simulator SDK compile check.
@@ -61,7 +65,7 @@ Record exact commit SHA, workflow run ID, and per-step result. A cancelled runne
 
 ## 5. Acceptance Gate
 
-M3-3A4 remains in progress until:
+M3-3A4 implementation and hosted CI gate are complete. Before any formal owner acceptance, retain the following review gate:
 - All regression tests compile and pass.
 - RT-safety / domain-boundary static checks pass.
 - iPadOS / iOS Simulator SDK compile succeeds.
