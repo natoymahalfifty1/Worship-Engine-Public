@@ -252,3 +252,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(m3_2c_quiescent_prepare_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME m3_2c_quiescent_prepare_tests COMMAND m3_2c_quiescent_prepare_tests)
+
+# Standalone pure-C public header self-containment test (M3-2D CI remediation).
+add_executable(public_header_compile_test
+    tests/PublicHeaderCompileTest.c
+)
+target_link_libraries(public_header_compile_test PRIVATE inpraise_audio_core)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(public_header_compile_test PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME public_header_compile_test COMMAND public_header_compile_test)
