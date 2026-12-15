@@ -12,7 +12,7 @@
 
 ## Current Verified Checkpoint
 
-- **Current main HEAD:** ffbfc69b49fb394858967a107c4f4b3cac55e305 (documentation-only tip; same file tree as the preceding documentation checkpoint).
+- **Previous docs checkpoint:** ffbfc69b49fb394858967a107c4f4b3cac55e305. The current ledger/handoff commit adds the source-reconciliation note; the M3-3A1 tested source commit remains 54a37398d545c3841224ec6a04bff406a56b465c.
 - **M3-3A1 source/test commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
 - **M3-3A1 exact-head macOS CI:** PASS — [Domain Swift Tests run 49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934), on the exact current source commit.
   - RT-Safety and Domain Boundary Static Checks: SUCCESS.
