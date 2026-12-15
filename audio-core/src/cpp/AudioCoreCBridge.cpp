@@ -1,23 +1,34 @@
 #include "inpraise_audio_core.h"
-#include "AudioCore.hpp"
+#include "AudioCoreCBridgeInternal.hpp"
+#include "SlotSynthHandle.hpp"
 
+#include <limits>
 #include <new>
-
-struct WKAudioCore {
-    inpraise::core::AudioCore impl;
-    explicit WKAudioCore(const inpraise::core::AudioFormatContract& fmt) noexcept : impl(fmt) {}
-};
+#include <string>
+#include <utility>
 
 extern "C" {
 
 WKAudioCore* wk_core_create(const WKAudioFormat* format) {
+    return wk_core_create_with_budget(format, WK_SF2_BUDGET_DEFAULT_BYTES);
+}
+
+WKAudioCore* wk_core_create_with_budget(const WKAudioFormat* format, uint64_t sf2BudgetLimitBytes) {
+    if (sf2BudgetLimitBytes == 0ULL) {
+        return nullptr;
+    }
+    // LOW-02: Validate Sf2MemoryBudget BEFORE constructing AudioCore / SynthScratchBuffers.
+    inpraise::audio::sf2::Sf2MemoryBudget budget(sf2BudgetLimitBytes);
+    if (!budget.valid()) {
+        return nullptr;
+    }
     inpraise::core::AudioFormatContract fmt{};
     if (format != nullptr) {
         fmt.sampleRate = format->sampleRate;
         fmt.channelCount = format->channelCount;
         fmt.maxFramesPerSlice = format->maxFramesPerSlice;
     }
-    return new (std::nothrow) WKAudioCore(fmt);
+    return new (std::nothrow) WKAudioCore(fmt, std::move(budget));
 }
 
 void wk_core_destroy(WKAudioCore* core) {
@@ -272,6 +283,132 @@ bool wk_core_try_get_patch_snapshot(const WKAudioCore* core, WKAudioPatchSnapsho
         return false;
     }
     return core->impl.tryGetPatchSnapshot(*outSnapshot);
+}
+
+WKSf2Error wk_core_load_slot_sf2(
+    WKAudioCore* core,
+    uint8_t slotIndex,
+    const char* utf8Path,
+    int32_t bank,
+    int32_t preset,
+    int32_t maxVoices,
+    uint16_t channelMask,
+    int8_t transposeSemitones) {
+    using namespace inpraise::audio::sf2;
+    if (core == nullptr || utf8Path == nullptr || utf8Path[0] == '\0') {
+        return WK_SF2_ERR_INVALID_ARG;
+    }
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS) {
+        return WK_SF2_ERR_INVALID_SLOT;
+    }
+    if (maxVoices < LoadedSoundFont::kMinMaxVoicesPerSlot ||
+        maxVoices > LoadedSoundFont::kMaxAllowedVoicesPerSlot) {
+        return WK_SF2_ERR_INVALID_ARG;
+    }
+
+    const std::string path(utf8Path);
+    // Conservative default validation cap bounded by the engine's Sf2MemoryBudget.
+    const std::uint64_t limit = core->sf2Budget.snapshot().limitBytes;
+    const std::uint64_t maxSource = std::min<std::uint64_t>(
+        limit, static_cast<std::uint64_t>(std::numeric_limits<int>::max()));
+    const ValidationPolicy policy{maxSource, maxSource};
+
+    const auto failuresBeforeLoad = core->sf2Budget.snapshot().allocationFailures;
+    const auto loaded = core->samplePool.loadOrGetFromFile(path, path, policy, core->sf2Budget);
+    if (!loaded.loaded()) {
+        if (loaded.fileError == FileSourceError::openFailed) {
+            return WK_SF2_ERR_FILE_NOT_FOUND;
+        }
+        if (loaded.fileError == FileSourceError::fileTooLarge ||
+            loaded.captureError == InputCaptureError::allocationFailed ||
+            loaded.captureError == InputCaptureError::sourceLimitExceeded ||
+            loaded.captureError == InputCaptureError::budgetUnavailable) {
+            return WK_SF2_ERR_BUDGET_LIMIT;
+        }
+        if (loaded.loadError == SoundFontLoadError::invalidBudget) {
+            return WK_SF2_ERR_BUDGET_LIMIT;
+        }
+        if (loaded.loadError == SoundFontLoadError::parserFailed &&
+            core->sf2Budget.snapshot().allocationFailures > failuresBeforeLoad) {
+            return WK_SF2_ERR_BUDGET_LIMIT;
+        }
+        return WK_SF2_ERR_INVALID_SF2;
+    }
+
+    // Verify preset existence before cloning.
+    if (loaded.entry->soundFont().presetIndex(bank, preset) < 0) {
+        return WK_SF2_ERR_PRESET_NOT_FOUND;
+    }
+
+    SlotSynthConfig cfg{};
+    cfg.maxVoices = maxVoices;
+    cfg.sampleRate = static_cast<int>(core->impl.format().sampleRate);
+    cfg.bank = bank;
+    cfg.preset = preset;
+    cfg.channelMask = channelMask;
+    cfg.transposeSemitones = transposeSemitones;
+
+    const auto failuresBefore = core->sf2Budget.snapshot().allocationFailures;
+    auto bundle = acquireSlotSynthBundle(core->samplePool, path, cfg, core->sf2Budget);
+    if (!bundle) {
+        if (core->sf2Budget.snapshot().allocationFailures > failuresBefore) {
+            return WK_SF2_ERR_BUDGET_LIMIT;
+        }
+        return WK_SF2_ERR_CLONE_FAILED;
+    }
+
+    const auto publishResult = core->impl.publishSlotInstrumentStatus(slotIndex, bundle);
+    if (publishResult != inpraise::core::AudioCore::SlotPublishResult::ok) {
+        // Caller retains ownership on failure; `bundle` closes cleanly off-RT here.
+        bundle.reset();
+        switch (publishResult) {
+            case inpraise::core::AudioCore::SlotPublishResult::invalidSlot:
+                return WK_SF2_ERR_INVALID_SLOT;
+            case inpraise::core::AudioCore::SlotPublishResult::invalidBundle:
+                return WK_SF2_ERR_INVALID_ARG;
+            case inpraise::core::AudioCore::SlotPublishResult::shutdown:
+                return WK_SF2_ERR_SHUTDOWN;
+            case inpraise::core::AudioCore::SlotPublishResult::queueFull:
+            case inpraise::core::AudioCore::SlotPublishResult::ok:
+            default:
+                return WK_SF2_ERR_QUEUE_FULL;
+        }
+    }
+    return WK_SF2_OK;
+}
+
+bool wk_core_clear_slot_instrument(WKAudioCore* core, uint8_t slotIndex) {
+    if (core == nullptr) {
+        return false;
+    }
+    return core->impl.clearSlotInstrument(slotIndex);
+}
+
+bool wk_core_collect_retired(WKAudioCore* core) {
+    if (core == nullptr) {
+        return false;
+    }
+    return core->impl.collectRetiredInstrument();
+}
+
+size_t wk_core_evict_unused_samples(WKAudioCore* core) {
+    if (core == nullptr) {
+        return 0U;
+    }
+    return core->samplePool.evictUnused();
+}
+
+bool wk_core_get_sf2_metrics(const WKAudioCore* core, WKSf2RuntimeMetrics* outMetrics) {
+    if (core == nullptr || outMetrics == nullptr) {
+        return false;
+    }
+    const auto snap = core->sf2Budget.snapshot();
+    outMetrics->budgetLimitBytes = snap.limitBytes;
+    outMetrics->budgetUsedBytes = snap.usedBytes;
+    outMetrics->budgetPeakBytes = snap.peakBytes;
+    outMetrics->samplePoolEntryCount = WKAudioCore::clampPoolEntryCount(core->samplePool.entryCount());
+    outMetrics->activeVoiceCount = core->impl.activeVoiceCount();
+    return true;
 }
 
 } // extern "C"

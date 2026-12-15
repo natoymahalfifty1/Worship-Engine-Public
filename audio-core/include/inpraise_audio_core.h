@@ -419,7 +419,15 @@ typedef struct WKAudioPatchSnapshot {
     WKAudioBusPatchState buses[WK_AUDIO_MAX_BUSES];
 } WKAudioPatchSnapshot;
 
+/* Provisional SF2 memory-budget tiers (unverified until physical iPad Gate G-01). */
+#define WK_SF2_BUDGET_DEFAULT_BYTES  (512ULL * 1024ULL * 1024ULL)
+#define WK_SF2_BUDGET_STANDARD_BYTES (1024ULL * 1024ULL * 1024ULL)
+#define WK_SF2_BUDGET_HIGH_BYTES     (2048ULL * 1024ULL * 1024ULL)
+
 WKAudioCore* wk_core_create(const WKAudioFormat* format);
+/// Creates a WKAudioCore owning one shared Sf2MemoryBudget and one SamplePool.
+/// Returns NULL if sf2BudgetLimitBytes is zero or allocation fails.
+WKAudioCore* wk_core_create_with_budget(const WKAudioFormat* format, uint64_t sf2BudgetLimitBytes);
 /// Shutdown contract: stop host callback delivery and producers first, call
 /// wk_core_begin_stop(), wait until wk_core_active_callbacks() is zero, and
 /// ensure no further calls can begin. Destroy then closes producer admission
@@ -480,6 +488,44 @@ bool wk_core_set_transpose(
     const int8_t busTranspose[WK_AUDIO_MAX_BUSES],
     uint8_t busTransposeMask);
 bool wk_core_try_get_patch_snapshot(const WKAudioCore* core, WKAudioPatchSnapshot* outSnapshot);
+
+/* M3-2B: Control-plane SF2 loading, retirement collection, eviction & metrics.
+ * Never call these functions from the real-time audio render callback. */
+typedef enum WKSf2Error {
+    WK_SF2_OK                   = 0U,
+    WK_SF2_ERR_INVALID_ARG      = 1U,
+    WK_SF2_ERR_INVALID_SLOT     = 2U,
+    WK_SF2_ERR_FILE_NOT_FOUND   = 3U,
+    WK_SF2_ERR_INVALID_SF2      = 4U,
+    WK_SF2_ERR_BUDGET_LIMIT     = 5U,
+    WK_SF2_ERR_PRESET_NOT_FOUND = 6U,
+    WK_SF2_ERR_QUEUE_FULL       = 7U,
+    WK_SF2_ERR_SHUTDOWN         = 8U,
+    WK_SF2_ERR_CLONE_FAILED     = 9U
+} WKSf2Error;
+
+typedef struct WKSf2RuntimeMetrics {
+    uint64_t budgetLimitBytes;
+    uint64_t budgetUsedBytes;
+    uint64_t budgetPeakBytes;
+    uint32_t samplePoolEntryCount;
+    uint32_t activeVoiceCount;
+} WKSf2RuntimeMetrics;
+
+WKSf2Error wk_core_load_slot_sf2(
+    WKAudioCore* core,
+    uint8_t slotIndex,
+    const char* utf8Path,
+    int32_t bank,
+    int32_t preset,
+    int32_t maxVoices,
+    uint16_t channelMask,
+    int8_t transposeSemitones);
+
+bool wk_core_clear_slot_instrument(WKAudioCore* core, uint8_t slotIndex);
+bool wk_core_collect_retired(WKAudioCore* core);
+size_t wk_core_evict_unused_samples(WKAudioCore* core);
+bool wk_core_get_sf2_metrics(const WKAudioCore* core, WKSf2RuntimeMetrics* outMetrics);
 
 #ifdef __cplusplus
 }

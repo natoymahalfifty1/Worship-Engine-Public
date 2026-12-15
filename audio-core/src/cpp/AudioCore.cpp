@@ -121,6 +121,7 @@ bool AudioCore::shutdown() noexcept {
         delete slotBundle;
         slotBundle = nullptr;
     }
+    metricActiveVoiceCount_.store(0U, std::memory_order_release);
     shutdownComplete_ = true;
     return true;
 }
@@ -166,6 +167,7 @@ bool AudioCore::areAllRtAtomicsLockFree() const noexcept {
            metricReleaseReserveOverflows_.is_lock_free() &&
            metricPanicRecoveryCount_.is_lock_free() &&
            metricActiveNoteCount_.is_lock_free() &&
+           metricActiveVoiceCount_.is_lock_free() &&
            metricAppliedPatchEpoch_.is_lock_free() &&
            metricDroppedPatchUpdates_.is_lock_free() &&
            metricDroppedFadeUpdates_.is_lock_free() &&
@@ -179,12 +181,36 @@ bool AudioCore::prepare(const AudioFormatContract& format) noexcept {
     if (shutdownRequested_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (activeCallbacks_.load(std::memory_order_acquire) != 0U ||
-        sessionActive_.load(std::memory_order_acquire)) {
+    // Dekker-paired with enterCallback()/beginStop() seq_cst operations so no
+    // callback can observe sessionActive_ == true after we observe activeCallbacks_ == 0
+    // (including on weakly ordered ARM64).
+    if (activeCallbacks_.load(std::memory_order_seq_cst) != 0U ||
+        sessionActive_.load(std::memory_order_seq_cst)) {
         return false;
     }
     if (!format.isValid()) {
         return false;
+    }
+    // Rebuild SynthScratchBuffers off-RT before mutating format_ or any engine state
+    // so allocation failure leaves the previous buffers and format completely intact.
+    std::unique_ptr<SynthScratchBuffers> replacementScratch{};
+    const bool needsScratchRebuild =
+        !synthScratchBuffers_ ||
+        !synthScratchBuffers_->valid() ||
+        synthScratchBuffers_->maxFrames != format.maxFramesPerSlice;
+    if (needsScratchRebuild) {
+        if (failNextScratchAllocForTest_) {
+            failNextScratchAllocForTest_ = false;
+            return false;
+        }
+        replacementScratch.reset(new (std::nothrow) SynthScratchBuffers(format.maxFramesPerSlice));
+        if (!replacementScratch || !replacementScratch->valid()) {
+            return false;
+        }
+    }
+    if (replacementScratch) {
+        // Swaps old buffer into replacementScratch, which destroys it off-RT on scope exit.
+        synthScratchBuffers_.swap(replacementScratch);
     }
     format_ = format;
     midiRing_.reset();
@@ -238,6 +264,7 @@ bool AudioCore::prepare(const AudioFormatContract& format) noexcept {
     pendingPanicChannelMask_ = 0U;
     activeNotesMask_ = {};
     activeNoteCount_ = 0U;
+    metricActiveVoiceCount_.store(0U, std::memory_order_release);
     rejectedOversizedRenderRequests_ = 0ULL;
     metricRejectedOversizedRenderRequests_.store(0ULL, std::memory_order_relaxed);
     appliedResetEpoch_ = requestedResetEpoch_.load(std::memory_order_acquire);
@@ -259,14 +286,14 @@ uint64_t AudioCore::beginSession() noexcept {
 
 void AudioCore::beginStop() noexcept {
     const std::lock_guard<std::mutex> producerLock(producerMutex_);
-    sessionActive_.store(false, std::memory_order_release);
+    sessionActive_.store(false, std::memory_order_seq_cst);
     sessionGeneration_.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool AudioCore::enterCallback(uint64_t expectedGeneration) noexcept {
-    activeCallbacks_.fetch_add(1, std::memory_order_acq_rel);
+    activeCallbacks_.fetch_add(1, std::memory_order_seq_cst);
     if (shutdownRequested_.load(std::memory_order_acquire) ||
-        !sessionActive_.load(std::memory_order_acquire) ||
+        !sessionActive_.load(std::memory_order_seq_cst) ||
         sessionGeneration_.load(std::memory_order_acquire) != expectedGeneration) {
         activeCallbacks_.fetch_sub(1, std::memory_order_release);
         return false;
@@ -592,20 +619,29 @@ bool AudioCore::publishInstrument(std::unique_ptr<InstrumentBundle>& bundle) noe
     return true;
 }
 
-bool AudioCore::publishSlotInstrument(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept {
-    if (slotIndex >= WK_AUDIO_MAX_SLOTS || !bundle) {
-        return false;
+AudioCore::SlotPublishResult AudioCore::publishSlotInstrumentStatus(
+    uint8_t slotIndex,
+    std::unique_ptr<InstrumentBundle>& bundle) noexcept {
+    if (slotIndex >= WK_AUDIO_MAX_SLOTS) {
+        return SlotPublishResult::invalidSlot;
+    }
+    if (!bundle) {
+        return SlotPublishResult::invalidBundle;
     }
     const std::lock_guard<std::mutex> producerLock(producerMutex_);
     if (shutdownRequested_.load(std::memory_order_acquire)) {
-        return false;
+        return SlotPublishResult::shutdown;
     }
     const SlotInstrumentCommand cmd{slotIndex, bundle.get()};
     if (!slotPublicationRing_.push(cmd)) {
-        return false;
+        return SlotPublishResult::queueFull;
     }
     bundle.release();
-    return true;
+    return SlotPublishResult::ok;
+}
+
+bool AudioCore::publishSlotInstrument(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept {
+    return publishSlotInstrumentStatus(slotIndex, bundle) == SlotPublishResult::ok;
 }
 
 bool AudioCore::clearSlotInstrument(uint8_t slotIndex) noexcept {
@@ -625,6 +661,16 @@ const InstrumentBundle* AudioCore::activeSlotInstrumentForTest(uint8_t slotIndex
         return nullptr;
     }
     return activeSlotInstruments_[slotIndex];
+}
+
+uint32_t AudioCore::synthScratchMaxFramesForTest() const noexcept {
+    return synthScratchBuffers_ ? synthScratchBuffers_->maxFrames : 0U;
+}
+
+const void* AudioCore::synthScratchStoragePtrForTest() const noexcept {
+    return (synthScratchBuffers_ && synthScratchBuffers_->valid())
+               ? synthScratchBuffers_->storage.data()
+               : nullptr;
 }
 
 bool AudioCore::collectRetiredInstrument() noexcept {
@@ -818,7 +864,8 @@ void AudioCore::renderInternal(
     uint64_t sampleTime) noexcept {
     if (frameCount > format_.maxFramesPerSlice) {
         // The host exceeded its negotiated slice. Define every output sample and
-        // reject the entire callback without partially advancing MIDI/ARP state.
+        // reject the entire callback without partially advancing MIDI/ARP or synth
+        // state; metricActiveVoiceCount_ intentionally preserves the last live count.
         if (outLeft != nullptr) {
             std::memset(outLeft, 0, static_cast<size_t>(frameCount) * sizeof(float));
         }
@@ -863,6 +910,7 @@ void AudioCore::renderInternal(
         if (outRight != nullptr && frameCount > 0U) {
             std::memset(outRight, 0, static_cast<size_t>(frameCount) * sizeof(float));
         }
+        metricActiveVoiceCount_.store(0U, std::memory_order_release);
         return;
     }
     applyInstrumentPublicationAtBlockBoundary();
@@ -1142,14 +1190,32 @@ void AudioCore::renderInternal(
             if (cursor < frames) {
                 renderRange(cursor, frames);
             }
+            uint32_t totalVoices = 0U;
             for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
                 if (synths[s] != nullptr) {
+                    totalVoices += static_cast<uint32_t>(std::max(0, synths[s]->activeVoiceCount()));
                     effectiveSlotInputs[s] = StereoBufferView{
                         synthScratchBuffers_->slotLeft(s),
                         synthScratchBuffers_->slotRight(s)};
                 }
             }
+            metricActiveVoiceCount_.store(totalVoices, std::memory_order_release);
+        } else {
+            metricActiveVoiceCount_.store(0U, std::memory_order_release);
         }
+    } else if (allowSlotSynthesis) {
+        // Zero-frame render or unavailable scratch buffers: reflect live post-adoption voice sum.
+        uint32_t totalVoices = 0U;
+        for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
+            auto* payload = inpraise::audio::sf2::inspectMutableSlotSynthBundle(activeSlotInstruments_[s]);
+            if (payload != nullptr && payload->synth().valid()) {
+                totalVoices += static_cast<uint32_t>(std::max(0, payload->synth().activeVoiceCount()));
+            }
+        }
+        metricActiveVoiceCount_.store(totalVoices, std::memory_order_release);
+    } else {
+        // renderWithSlotInputs() mixes external inputs and does not execute slot synthesis.
+        metricActiveVoiceCount_.store(0U, std::memory_order_release);
     }
 
     if (mixer_ && patchStorage_ && outLeft != nullptr && outRight != nullptr && frames > 0U) {

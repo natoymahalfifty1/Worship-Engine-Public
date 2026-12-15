@@ -227,11 +227,25 @@ public:
     /// Additive bounded 16-slot instrument publication (M2).
     /// Transfers ownership of `bundle` to `slotPublicationRing_` on success;
     /// leaves `bundle` owned by the caller on invalid slot, shutdown, or full queue.
+    enum class SlotPublishResult : uint8_t {
+        ok = 0,
+        invalidSlot = 1,
+        invalidBundle = 2,
+        shutdown = 3,
+        queueFull = 4
+    };
+    SlotPublishResult publishSlotInstrumentStatus(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept;
     bool publishSlotInstrument(uint8_t slotIndex, std::unique_ptr<InstrumentBundle>& bundle) noexcept;
     /// Enqueues a safe block-boundary unload (`nullptr`) for `slotIndex`.
     bool clearSlotInstrument(uint8_t slotIndex) noexcept;
     /// Inspection helper for deterministic tests (call only when quiescent or single-threaded).
     const InstrumentBundle* activeSlotInstrumentForTest(uint8_t slotIndex) const noexcept;
+    /// Inspection and fault-injection helpers for quiescent prepare() tests (M3-2C).
+    uint32_t synthScratchMaxFramesForTest() const noexcept;
+    const void* synthScratchStoragePtrForTest() const noexcept;
+    void setFailNextScratchAllocForTest(bool fail) noexcept { failNextScratchAllocForTest_ = fail; }
+    /// Wait-free atomic snapshot of active synthesized voices across all 16 slots.
+    uint32_t activeVoiceCount() const noexcept { return metricActiveVoiceCount_.load(std::memory_order_acquire); }
     /// Control/worker consumer; concurrent control callers are serialized
     /// through dequeue and destruction. PayloadDestroy must not re-enter AudioCore.
     bool collectRetiredInstrument() noexcept;
@@ -334,6 +348,7 @@ private:
         uint64_t sampleTime) noexcept;
     // Constructor-owned planar stereo synthesis scratch buffers (zero RT alloc).
     std::unique_ptr<SynthScratchBuffers> synthScratchBuffers_{};
+    bool failNextScratchAllocForTest_{false}; // control-side test hook (producerMutex_)
     // Engine-lifetime heap-owned mixer (~37 KB scratch arrays; never stack-allocated in render()).
     std::unique_ptr<AudioMixer> mixer_{};
 
@@ -423,6 +438,7 @@ private:
     std::atomic<uint64_t> metricReleaseReserveOverflows_{0};
     std::atomic<uint64_t> metricPanicRecoveryCount_{0};
     std::atomic<uint32_t> metricActiveNoteCount_{0};
+    std::atomic<uint32_t> metricActiveVoiceCount_{0};
     std::atomic<uint64_t> metricRejectedOversizedRenderRequests_{0};
     std::atomic<uint64_t> metricAppliedPatchEpoch_{0};
     std::atomic<uint64_t> metricDroppedPatchUpdates_{0};

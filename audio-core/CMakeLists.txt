@@ -219,3 +219,36 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(m3_1d_sample_rate_and_edge_tests PRIVATE -Wall -Wextra -Wpedantic)
 endif()
 add_test(NAME m3_1d_sample_rate_and_edge_tests COMMAND m3_1d_sample_rate_and_edge_tests)
+
+# TASK 011-C M3-2A: WKAudioCore host state (shared Sf2MemoryBudget + SamplePool
+# + AudioCore), budget tiers, exhaustion rollback, and reverse destruction order.
+add_executable(m3_2a_host_state_and_budget_tests
+    tests/M3_2AHostStateAndBudgetTests.cpp
+)
+target_link_libraries(m3_2a_host_state_and_budget_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_2a_host_state_and_budget_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_2a_host_state_and_budget_tests COMMAND m3_2a_host_state_and_budget_tests)
+
+# TASK 011-C M3-2B: Control-plane C ABI v2 (SF2 load/clear/collect/evict/metrics)
+# plus M3-2A LOW-01/LOW-02 validation and rollback tests.
+add_executable(m3_2b_control_plane_c_abi_tests
+    tests/M3_2BControlPlaneCAbiTests.cpp
+)
+target_link_libraries(m3_2b_control_plane_c_abi_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_2b_control_plane_c_abi_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_2b_control_plane_c_abi_tests COMMAND m3_2b_control_plane_c_abi_tests)
+
+# TASK 011-C M3-2C: Quiescent wk_core_prepare() SynthScratchBuffers rebuild,
+# format validation, alloc-failure preservation, and concurrency tests.
+add_executable(m3_2c_quiescent_prepare_tests
+    tests/M3_2CQuiescentPrepareTests.cpp
+)
+target_link_libraries(m3_2c_quiescent_prepare_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_2c_quiescent_prepare_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_2c_quiescent_prepare_tests COMMAND m3_2c_quiescent_prepare_tests)
