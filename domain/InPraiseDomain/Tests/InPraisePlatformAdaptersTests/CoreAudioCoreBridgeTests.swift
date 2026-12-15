@@ -1390,8 +1390,10 @@ final class CoreAudioCoreBridgeAsyncSf2Tests: XCTestCase {
         var clearCalls: [UInt8] = []
         var loadError: AudioCoreSf2Error?
         var destroyCount = 0
+        var beginStopCount = 0
         var onLoadEntered: ((AudioCoreSf2LoadRequest) -> Void)?
         var onClearEntered: ((UInt8) -> Void)?
+        var onBeginStopEntered: (() -> Void)?
         var onDestroyEntered: (() -> Void)?
 
         func create(format: AudioCoreFormat) -> AudioCoreOpaqueHandle? {
@@ -1409,7 +1411,12 @@ final class CoreAudioCoreBridgeAsyncSf2Tests: XCTestCase {
         func atomicsLockFree(_ handle: AudioCoreOpaqueHandle) -> Bool { true }
         func prepare(_ handle: AudioCoreOpaqueHandle, format: AudioCoreFormat) -> Bool { true }
         func beginSession(_ handle: AudioCoreOpaqueHandle) -> UInt64 { 1 }
-        func beginStop(_ handle: AudioCoreOpaqueHandle) {}
+        func beginStop(_ handle: AudioCoreOpaqueHandle) {
+            lock.lock()
+            beginStopCount += 1
+            lock.unlock()
+            onBeginStopEntered?()
+        }
         func enterCallback(_ handle: AudioCoreOpaqueHandle, expectedGeneration: UInt64) -> Bool { false }
         func leaveCallback(_ handle: AudioCoreOpaqueHandle) {}
         func activeCallbacks(_ handle: AudioCoreOpaqueHandle) -> UInt32 { 0 }
@@ -1714,6 +1721,108 @@ final class CoreAudioCoreBridgeAsyncSf2Tests: XCTestCase {
             }
             XCTAssertEqual(done.wait(timeout: .now() + 2.0), .success)
             XCTAssertEqual(destroyed.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+    }
+
+    func testBeginStopIsExactlyOnceAcrossPublicAndTeardownPaths() {
+        // 1. Public beginStop() followed by teardown().
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            bridge.beginStop()
+            bridge.teardown()
+            XCTAssertEqual(cabi.beginStopCount, 1)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+
+        // 2. Teardown without prior public beginStop().
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            bridge.teardown()
+            XCTAssertEqual(cabi.beginStopCount, 1)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+
+        // 3. Concurrent public beginStop() calls invoke C ABI exactly once.
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            let stopEntered = DispatchSemaphore(value: 0)
+            let releaseStop = DispatchSemaphore(value: 0)
+            defer { releaseStop.signal() }
+            cabi.onBeginStopEntered = {
+                stopEntered.signal()
+                releaseStop.wait()
+            }
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            let done1 = DispatchSemaphore(value: 0)
+            let done2 = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.beginStop()
+                done1.signal()
+            }
+            XCTAssertEqual(stopEntered.wait(timeout: .now() + 2.0), .success)
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.beginStop()
+                done2.signal()
+            }
+            XCTAssertEqual(done2.wait(timeout: .now() + 2.0), .success)
+            releaseStop.signal()
+            XCTAssertEqual(done1.wait(timeout: .now() + 2.0), .success)
+            bridge.teardown()
+            XCTAssertEqual(cabi.beginStopCount, 1)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+
+        // 4. Teardown racing with blocked in-flight public beginStop() waits & stops exactly once.
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            let stopEntered = DispatchSemaphore(value: 0)
+            let releaseStop = DispatchSemaphore(value: 0)
+            let destroyEntered = DispatchSemaphore(value: 0)
+            defer { releaseStop.signal() }
+            cabi.onBeginStopEntered = {
+                stopEntered.signal()
+                releaseStop.wait()
+            }
+            cabi.onDestroyEntered = { destroyEntered.signal() }
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            let stopDone = DispatchSemaphore(value: 0)
+            let td1Done = DispatchSemaphore(value: 0)
+            let td2Done = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.beginStop()
+                stopDone.signal()
+            }
+            XCTAssertEqual(stopEntered.wait(timeout: .now() + 2.0), .success)
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.teardown()
+                td1Done.signal()
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                bridge.teardown()
+                td2Done.signal()
+            }
+            XCTAssertEqual(destroyEntered.wait(timeout: .now() + 0.1), .timedOut)
+            releaseStop.signal()
+            XCTAssertEqual(stopDone.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(destroyEntered.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(td1Done.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(td2Done.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(cabi.beginStopCount, 1)
             XCTAssertEqual(cabi.destroyCount, 1)
         }
     }

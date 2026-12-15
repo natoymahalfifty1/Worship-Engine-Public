@@ -36,7 +36,7 @@
 - **iOS Simulator SDK build:** BUILD SUCCEEDED.
 - **Overall exact-head macOS CI:** COMPLETED / SUCCESS.
 - **M3-3A1:** COMPLETE / CI-VERIFIED.
-- **TASK 011-C M3-3A2:** COMPLETE / CI-VERIFIED on `351f46ea38fdaf37e93c568a97c4a0f545ba3545` — `Domain Swift Tests` run [49482862242](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49482862242) (`success`: RT-safety, SwiftPM build/tests, iOS Simulator SDK build; `docs/TASK_011_C_M3_3A2_IMPLEMENTATION_REPORT.md`).
+- **TASK 011-C M3-3A2:** IMPLEMENTED — PENDING HOSTED MACOS CI (shared `StopState` + `performBeginStopOnce(fromTeardown:)` remediation; prior M3-3A2 `351f46ea` passed Run `49482862242`).
 - **TASK 011-C M3-3A3, M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
 
 ## E. M3-3A1 Scope Completed

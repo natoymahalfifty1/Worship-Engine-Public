@@ -504,6 +504,12 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         case destroyed
     }
 
+    private enum StopState {
+        case notStopped
+        case stopping
+        case stopped
+    }
+
     private final class PendingSf2Request {
         let id: AudioCoreSf2RequestID
         var inFlight = false
@@ -531,6 +537,7 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         let completionDepthKey = "com.inpraise.audiocore.completionDepth"
 
         var lifecycleState: LifecycleState = .active
+        var stopState: StopState = .notStopped
         var isTornDown = false
         var destroyStarted = false
         var activeControlReads = 0
@@ -718,6 +725,45 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             stateLock.unlock()
         }
 
+        func performBeginStopOnce(fromTeardown: Bool) {
+            stateLock.lock()
+            if !fromTeardown {
+                guard lifecycleState == .active, !isTornDown else {
+                    stateLock.unlock()
+                    return
+                }
+            }
+            switch stopState {
+            case .stopped:
+                stateLock.unlock()
+                return
+            case .stopping:
+                if fromTeardown {
+                    while stopState != .stopped {
+                        stateLock.wait()
+                    }
+                }
+                stateLock.unlock()
+                return
+            case .notStopped:
+                stopState = .stopping
+                if !fromTeardown {
+                    activeControlReads += 1
+                }
+                stateLock.unlock()
+            }
+
+            cabi.beginStop(handle)
+
+            stateLock.lock()
+            stopState = .stopped
+            if !fromTeardown {
+                activeControlReads -= 1
+            }
+            stateLock.broadcast()
+            stateLock.unlock()
+        }
+
         private func runDestroy() {
             stateLock.lock()
             while activeLoaderWorkers > 0 || activeControlReads > 0 || activeCompletions > 0 {
@@ -726,8 +772,8 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             let finishedObserver = teardownObserverForTest
             stateLock.unlock()
 
-            // Teardown-owned calls (must NOT acquire control-read leases).
-            cabi.beginStop(handle)
+            // Shared exactly-once stop transition (skips if public beginStop already ran).
+            performBeginStopOnce(fromTeardown: true)
             while cabi.activeCallbacks(handle) > 0 {
                 Thread.sleep(forTimeInterval: 0.0005)
             }
@@ -846,9 +892,7 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
     }
 
     public func beginStop() {
-        guard owner.beginControlRead() else { return }
-        defer { owner.endControlRead() }
-        owner.cabi.beginStop(owner.handle)
+        owner.performBeginStopOnce(fromTeardown: false)
     }
 
     public func activeCallbackCount() -> UInt32 {
