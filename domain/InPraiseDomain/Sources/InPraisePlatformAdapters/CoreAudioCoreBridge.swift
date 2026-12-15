@@ -992,6 +992,10 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         return owner.activeMaintenanceWorkers
     }
 
+    var isOnMaintenanceQueueForTest: Bool {
+        owner.isOnMaintenanceQueue
+    }
+
     var maintenanceEpochForTest: UInt64 {
         owner.stateLock.lock()
         defer { owner.stateLock.unlock() }
