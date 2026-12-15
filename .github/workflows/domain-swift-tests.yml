@@ -18,7 +18,7 @@ on:
 
 jobs:
   swift-domain-tests-macos:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - name: Run RT-Safety and Domain Boundary Static Checks
