@@ -1,6 +1,6 @@
 # TASK 011-C M3-3A3 — Implementation Report
 
-**Status:** `IMPLEMENTED — PENDING HOSTED MACOS CI`  
+**Status:** `CI-VERIFIED — INDEPENDENT REVIEW CONDITIONAL PASS; OWNER ACCEPTANCE PENDING`  
 **Canonical Repository:** `natoymahalfifty1/Worship-Engine-Public`  
 **Branch:** `feat/m3-3a3-maintenance-scheduler`  
 **Baseline `main` HEAD:** `8c58280a97ebb38e4b33eee66c92405cb6d8988a`  
@@ -74,9 +74,24 @@ Added to `CoreAudioCoreBridgeTests.swift`:
 ## 4. Validation Status
 
 - **Local Windows environment:** `swift`, `py -3`, `gh`, and Xcode are unavailable locally; no local Swift compilation or test execution was performed.
-- **Failed hosted macOS CI on `73c4e832aa2ca28299331449d98d7fefb85ea7b2`:**
-  - `Domain Swift Tests` Run #9 (`49505485546`) — failed during Swift build and tests; iOS Simulator SDK build skipped.
-  - `Domain Swift Tests` Run #10 (`49506838735`) — failed during Swift build and tests; iOS Simulator SDK build skipped.
-  - **Root cause:** `testRenderCallbackDoesNotTriggerMaintenance()` in `CoreAudioCoreBridgeTests.swift` (~line 2036) called `AudioCoreRenderBuffer(left:right:frameCount:)` without required `sampleRate` and `sampleTime` parameters (`init(left:right:frameCount:sampleRate:sampleTime:)`).
-- **Remediation:** Test-only fix in `CoreAudioCoreBridgeTests.swift` adding `sampleRate: 48_000, sampleTime: 0` to match the existing test convention (lines 795-801 and 889-895). Verified all 8 other `AudioCoreRenderBuffer(...)` calls already pass both parameters. Zero production code, C++, C ABI, or workflow changes.
-- **Hosted macOS CI (remediated commit):** Pending push and `workflow_dispatch` execution of `Domain Swift Tests` on `feat/m3-3a3-maintenance-scheduler`. Do not mark `CI-VERIFIED` until all steps succeed on the new exact commit.
+- **Failed hosted macOS CI on initial implementation commit `73c4e832aa2ca28299331449d98d7fefb85ea7b2`:**
+  - `Domain Swift Tests` Run #9 (`49505485546`) and Run #10 (`49506838735`) failed during Swift build/tests.
+  - Root cause: `testRenderCallbackDoesNotTriggerMaintenance()` called `AudioCoreRenderBuffer(left:right:frameCount:)` without required `sampleRate` and `sampleTime`.
+- **Remediation:** Test-only fix in `CoreAudioCoreBridgeTests.swift` added `sampleRate: 48_000, sampleTime: 0`. No production Swift, C++, C ABI, or workflow files were changed by this remediation.
+- **Hosted macOS CI — exact remediated commit:** PASS.
+  - Workflow: `Domain Swift Tests`, Run #11, ID `49511719583`.
+  - Exact branch: `feat/m3-3a3-maintenance-scheduler`.
+  - Exact `head_sha`: `28578bb9e6262db3ec55b823a7e8446681782b77`.
+  - URL: https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49511719583
+  - RT-Safety and Domain Boundary Static Checks: SUCCESS.
+  - Build and Test InPraiseDomain and InPraisePlatformAdapters: SUCCESS.
+  - iPadOS / iOS Simulator SDK compile check: SUCCESS.
+  - Overall workflow: COMPLETED / SUCCESS. All required job steps completed successfully.
+- **Independent source review:** Conditional PASS; no blocking source defect was identified in the reviewed maintenance scheduling, timer lifecycle, stale-epoch rejection, shared worker/control-read lifetime lease, teardown coordination, or render-callback isolation. The C++ retirement collector and sample-pool eviction functions used by the bridge were also inspected.
+- **Non-blocking test-quality follow-ups (not treated as implementation blockers):**
+  1. The fake C ABI's `collectExecutedOnMaintenanceQueue` flag is not currently asserted by `testPeriodicMaintenanceCollectsAndEvictsOnMaintenanceQueue`; add an explicit assertion.
+  2. `testTeardownWaitsForBlockedCollectionAndEvictionCycle` exercises the shared manual-cycle executor rather than driving the teardown race from an actual periodic timer tick; add timer-driven coverage if desired.
+  3. `testConfigValidationAndOverflowSafeDispatchInterval` tests invalid/extreme configuration values but does not directly assert representative `DispatchTimeInterval` enum outputs; add explicit conversion assertions.
+  4. The weak-owner test validates bridge deallocation and exactly-once destruction; direct observation of the private `CoreHandleOwner` is not available to the test and is not required for this review.
+- **Branch / merge boundary:** The feature branch HEAD is `28578bb9e6262db3ec55b823a7e8446681782b77`; `main` remains unchanged at `8c58280a97ebb38e4b33eee66c92405cb6d8988a`. This documentation update does not merge the branch.
+- **Milestone decision:** M3-3A3 is CI-VERIFIED and has an independent-review CONDITIONAL PASS. Formal owner acceptance remains pending. Do not mark the milestone COMPLETE / OWNER-ACCEPTED, merge to `main`, or begin M3-3B / M3-3C until the owner explicitly authorizes those transitions.
