@@ -2036,7 +2036,9 @@ final class CoreAudioCoreBridgeMaintenanceTests: XCTestCase {
                     buffer: AudioCoreRenderBuffer(
                         left: lPtr.baseAddress!,
                         right: rPtr.baseAddress!,
-                        frameCount: 64
+                        frameCount: 64,
+                        sampleRate: 48_000,
+                        sampleTime: 0
                     )
                 )
             }

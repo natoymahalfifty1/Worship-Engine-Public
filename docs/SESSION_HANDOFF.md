@@ -37,7 +37,7 @@
 - **Overall exact-head macOS CI:** COMPLETED / SUCCESS.
 - **M3-3A1:** COMPLETE / CI-VERIFIED.
 - **TASK 011-C M3-3A2:** COMPLETE / CI-VERIFIED on `9b2732922298816c9f08409dffc38f7e19e52e72` (shared `StopState` + `performBeginStopOnce(fromTeardown:)`; `Domain Swift Tests` run [49486051278](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49486051278) `success`; prior `351f46ea` passed Run `49482862242`).
-- **TASK 011-C M3-3A3:** IMPLEMENTED — PENDING HOSTED MACOS CI on branch `feat/m3-3a3-maintenance-scheduler` (from `8c58280a97ebb38e4b33eee66c92405cb6d8988a`). Dedicated `maintenanceQueue`, weak-captured `DispatchSourceTimer`, cycle-level admission lease (`activeMaintenanceWorkers` + `activeControlReads`), checked `maintenanceEpoch` exhaustion, and 9 deterministic tests (`CoreAudioCoreBridgeMaintenanceTests`). See `docs/TASK_011_C_M3_3A3_IMPLEMENTATION_REPORT.md`.
+- **TASK 011-C M3-3A3:** IMPLEMENTED — PENDING HOSTED MACOS CI on branch `feat/m3-3a3-maintenance-scheduler` (from `8c58280a97ebb38e4b33eee66c92405cb6d8988a`). Prior commit `73c4e832aa2ca28299331449d98d7fefb85ea7b2` failed `Domain Swift Tests` Run #9 (`49505485546`) & Run #10 (`49506838735`) on missing `sampleRate`/`sampleTime` in `CoreAudioCoreBridgeTests.swift:2036`. Test-only fix applied (`sampleRate: 48_000, sampleTime: 0`); awaiting hosted macOS CI on the remediated commit. See `docs/TASK_011_C_M3_3A3_IMPLEMENTATION_REPORT.md`.
 - **TASK 011-C M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
 
 ## E. M3-3A1 Scope Completed

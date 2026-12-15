@@ -74,4 +74,9 @@ Added to `CoreAudioCoreBridgeTests.swift`:
 ## 4. Validation Status
 
 - **Local Windows environment:** `swift`, `py -3`, `gh`, and Xcode are unavailable locally; no local Swift compilation or test execution was performed.
-- **Hosted macOS CI:** Pending push and workflow execution check on `feat/m3-3a3-maintenance-scheduler`. Do not mark `CI-VERIFIED` until `Domain Swift Tests` completes with `success` on the exact commit.
+- **Failed hosted macOS CI on `73c4e832aa2ca28299331449d98d7fefb85ea7b2`:**
+  - `Domain Swift Tests` Run #9 (`49505485546`) — failed during Swift build and tests; iOS Simulator SDK build skipped.
+  - `Domain Swift Tests` Run #10 (`49506838735`) — failed during Swift build and tests; iOS Simulator SDK build skipped.
+  - **Root cause:** `testRenderCallbackDoesNotTriggerMaintenance()` in `CoreAudioCoreBridgeTests.swift` (~line 2036) called `AudioCoreRenderBuffer(left:right:frameCount:)` without required `sampleRate` and `sampleTime` parameters (`init(left:right:frameCount:sampleRate:sampleTime:)`).
+- **Remediation:** Test-only fix in `CoreAudioCoreBridgeTests.swift` adding `sampleRate: 48_000, sampleTime: 0` to match the existing test convention (lines 795-801 and 889-895). Verified all 8 other `AudioCoreRenderBuffer(...)` calls already pass both parameters. Zero production code, C++, C ABI, or workflow changes.
+- **Hosted macOS CI (remediated commit):** Pending push and `workflow_dispatch` execution of `Domain Swift Tests` on `feat/m3-3a3-maintenance-scheduler`. Do not mark `CI-VERIFIED` until all steps succeed on the new exact commit.
