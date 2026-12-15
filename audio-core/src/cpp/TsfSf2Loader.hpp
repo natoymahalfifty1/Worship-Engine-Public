@@ -38,6 +38,10 @@ private:
 
 class LoadedSoundFont {
 public:
+    static constexpr int kDefaultMaxVoicesPerSlot = 16;
+    static constexpr int kMinMaxVoicesPerSlot = 1;
+    static constexpr int kMaxAllowedVoicesPerSlot = 64;
+
     LoadedSoundFont() noexcept = default;
     ~LoadedSoundFont();
     LoadedSoundFont(LoadedSoundFont&& other) noexcept;
@@ -48,7 +52,28 @@ public:
     bool valid() const noexcept { return font_ != nullptr; }
     int presetCount() const noexcept;
     int presetIndex(int bank, int preset) const noexcept;
+    int voiceCount() const noexcept;
+    int maxVoiceCount() const noexcept;
+    void* rawFontHandle() noexcept { return font_; }
+    const void* rawFontHandle() const noexcept { return font_; }
+    static std::size_t tsfStructBytes() noexcept;
+    static std::size_t tsfVoiceStructBytes() noexcept;
+    const Sf2MemoryBudget& budget() const noexcept { return budget_; }
     void reset() noexcept;
+
+    // Control/worker-thread only. Creates a TSF_STEREO_UNWEAVED clone sharing
+    // immutable preset/sample data with its own preallocated voice array.
+    // Callers sharing a template's non-atomic TSF refCount MUST hold the
+    // owning SharedSampleEntry::tsfLifecycleMutex() across both cloning and
+    // closing (see SharedSampleEntry::cloneWithMaxVoices / closeClone).
+    LoadedSoundFont cloneWithMaxVoices(int maxVoices,
+                                       int sampleRate,
+                                       const Sf2MemoryBudget& cloneBudget) const noexcept;
+
+    // Control-thread diagnostic helper reproducing tsf_copy() without calling
+    // tsf_set_max_voices() on the copy (to test the maxVoiceNum copy trap).
+    LoadedSoundFont rawCopyWithoutVoiceInitForTest(
+        const Sf2MemoryBudget& cloneBudget) const noexcept;
 
 private:
     friend struct SoundFontLoadResult;

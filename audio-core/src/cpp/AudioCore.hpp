@@ -45,6 +45,7 @@ public:
     }
 
     const void* payload() const noexcept { return payload_; }
+    void* mutablePayload() noexcept { return payload_; }
     size_t accountedBytes() const noexcept { return accountedBytes_; }
     bool hasDestroyer(PayloadDestroy destroy) const noexcept { return destroy_ == destroy; }
 
@@ -320,6 +321,19 @@ private:
         std::array<WKAudioPatchSnapshot, 3> snapshotSlots{};
     };
     std::unique_ptr<PatchStorage> patchStorage_{};
+    struct SynthScratchBuffers;
+    void renderInternal(
+        const std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS>& slotInputs,
+        bool allowSlotSynthesis,
+        float* outLeft,
+        float* outRight,
+        uint32_t frameCount,
+        double sampleRate,
+        uint64_t renderDurationNs,
+        bool hostDiscontinuity,
+        uint64_t sampleTime) noexcept;
+    // Constructor-owned planar stereo synthesis scratch buffers (zero RT alloc).
+    std::unique_ptr<SynthScratchBuffers> synthScratchBuffers_{};
     // Engine-lifetime heap-owned mixer (~37 KB scratch arrays; never stack-allocated in render()).
     std::unique_ptr<AudioMixer> mixer_{};
 

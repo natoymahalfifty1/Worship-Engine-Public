@@ -47,7 +47,8 @@ std::unique_ptr<inpraise::core::InstrumentBundle> wrapLoadedSoundFontInBundle(
 
 const TsfInstrumentPayload* inspectTsfInstrumentBundle(
     const inpraise::core::InstrumentBundle* bundle) noexcept {
-    if (bundle == nullptr || bundle->payload() == nullptr) {
+    if (bundle == nullptr || bundle->payload() == nullptr ||
+        !bundle->hasDestroyer(&destroyTsfInstrumentPayload)) {
         return nullptr;
     }
     return static_cast<const TsfInstrumentPayload*>(bundle->payload());

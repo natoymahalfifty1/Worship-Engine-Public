@@ -1,4 +1,5 @@
 #include "AudioCore.hpp"
+#include "SlotSynthHandle.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -6,8 +7,41 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace inpraise::core {
+
+struct AudioCore::SynthScratchBuffers {
+    uint32_t maxFrames{0U};
+    // Final per-slot planar stereo output: slot * 2 * maxFrames + [L | R].
+    std::vector<float> storage{};
+    // Single reusable sub-block temp buffer (2 * maxFrames) for TSF_STEREO_UNWEAVED.
+    std::vector<float> subTemp{};
+
+    explicit SynthScratchBuffers(uint32_t maxFramesPerSlice) noexcept : maxFrames(maxFramesPerSlice) {
+        if (maxFramesPerSlice == 0U) return;
+        try {
+            storage.assign(
+                static_cast<size_t>(WK_AUDIO_MAX_SLOTS) * 2U * static_cast<size_t>(maxFramesPerSlice),
+                0.0f);
+            subTemp.assign(2U * static_cast<size_t>(maxFramesPerSlice), 0.0f);
+        } catch (...) {
+            maxFrames = 0U;
+            storage.clear();
+            subTemp.clear();
+        }
+    }
+
+    bool valid() const noexcept { return maxFrames > 0U && !storage.empty() && !subTemp.empty(); }
+
+    float* slotLeft(uint32_t slotIndex) noexcept {
+        return storage.data() +
+               static_cast<size_t>(slotIndex) * 2U * static_cast<size_t>(maxFrames);
+    }
+    float* slotRight(uint32_t slotIndex) noexcept {
+        return slotLeft(slotIndex) + static_cast<size_t>(maxFrames);
+    }
+};
 
 bool AudioFormatContract::isValid() const noexcept {
     if (!std::isfinite(sampleRate) || sampleRate < 8000.0 || sampleRate > 384000.0) {
@@ -24,10 +58,12 @@ bool AudioFormatContract::isValid() const noexcept {
 
 AudioCore::AudioCore(const AudioFormatContract& format) noexcept
     : patchStorage_(new (std::nothrow) PatchStorage{}),
+      synthScratchBuffers_(nullptr),
       mixer_(new (std::nothrow) AudioMixer{}) {
     if (format.isValid()) {
         format_ = format;
     }
+    synthScratchBuffers_.reset(new (std::nothrow) SynthScratchBuffers(format_.maxFramesPerSlice));
     if (patchStorage_) {
         patchStorage_->rtPatchState.abiVersion = WK_AUDIO_PATCH_ABI_VERSION;
         patchStorage_->rtPatchState.masterVolume = 100.0;
@@ -737,8 +773,9 @@ void AudioCore::render(
     bool hostDiscontinuity,
     uint64_t sampleTime) noexcept {
     static constexpr std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS> kEmptySlotInputs{};
-    renderWithSlotInputs(
+    renderInternal(
         kEmptySlotInputs,
+        true,
         outLeft,
         outRight,
         frameCount,
@@ -750,6 +787,28 @@ void AudioCore::render(
 
 void AudioCore::renderWithSlotInputs(
     const std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS>& slotInputs,
+    float* outLeft,
+    float* outRight,
+    uint32_t frameCount,
+    double sampleRate,
+    uint64_t renderDurationNs,
+    bool hostDiscontinuity,
+    uint64_t sampleTime) noexcept {
+    renderInternal(
+        slotInputs,
+        false,
+        outLeft,
+        outRight,
+        frameCount,
+        sampleRate,
+        renderDurationNs,
+        hostDiscontinuity,
+        sampleTime);
+}
+
+void AudioCore::renderInternal(
+    const std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS>& slotInputs,
+    bool allowSlotSynthesis,
     float* outLeft,
     float* outRight,
     uint32_t frameCount,
@@ -1030,9 +1089,71 @@ void AudioCore::renderWithSlotInputs(
         dispatchedMidiEvents_ += 1ULL;
     }
 
-    // 7. Execute engine-owned AudioMixer over the RT-owned patch state and slot inputs.
+    // 7. Execute optional per-slot synthesis (M3-1C) with sample-offset MIDI slicing,
+    // then run engine-owned AudioMixer over RT-owned patch state and slot inputs.
+    std::array<StereoBufferView, WK_AUDIO_MAX_SLOTS> effectiveSlotInputs = slotInputs;
+    if (allowSlotSynthesis && synthScratchBuffers_ && synthScratchBuffers_->valid() && frames > 0U) {
+        bool anySynthActive = false;
+        std::array<inpraise::audio::sf2::SlotSynthHandle*, WK_AUDIO_MAX_SLOTS> synths{};
+        for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
+            auto* payload = inpraise::audio::sf2::inspectMutableSlotSynthBundle(activeSlotInstruments_[s]);
+            if (payload != nullptr && payload->synth().valid()) {
+                synths[s] = &payload->mutableSynth();
+                anySynthActive = true;
+            }
+        }
+        if (anySynthActive) {
+            uint32_t cursor = 0U;
+            size_t evIdx = 0U;
+            auto renderRange = [&](uint32_t startFrame, uint32_t endFrame) noexcept {
+                if (endFrame <= startFrame) return;
+                const uint32_t subFrames = endFrame - startFrame;
+                float* temp = synthScratchBuffers_->subTemp.data();
+                for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
+                    if (synths[s] == nullptr) continue;
+                    synths[s]->renderUnweaved(temp, subFrames);
+                    std::memcpy(synthScratchBuffers_->slotLeft(s) + startFrame,
+                                temp,
+                                static_cast<size_t>(subFrames) * sizeof(float));
+                    std::memcpy(synthScratchBuffers_->slotRight(s) + startFrame,
+                                temp + subFrames,
+                                static_cast<size_t>(subFrames) * sizeof(float));
+                }
+            };
+
+            while (evIdx < eventCount) {
+                const TimedMidiEvent& ev = mergedEvents[evIdx];
+                // Events are ordered by (barrierEpoch, sampleOffset, seqIndex) to
+                // preserve TASK 012 release-reserve barriers. Clamping target to
+                // [cursor, frames] keeps sub-block rendering strictly monotonic
+                // and bounds-safe even if a later epoch carries an earlier offset (LOW-01).
+                const uint32_t target = std::min<uint32_t>(ev.sampleOffset, frames);
+                if (target > cursor) {
+                    renderRange(cursor, target);
+                    cursor = target;
+                }
+                for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
+                    if (synths[s] != nullptr) {
+                        synths[s]->handleMidiEvent(ev.status, ev.data1, ev.data2);
+                    }
+                }
+                ++evIdx;
+            }
+            if (cursor < frames) {
+                renderRange(cursor, frames);
+            }
+            for (uint32_t s = 0U; s < WK_AUDIO_MAX_SLOTS; ++s) {
+                if (synths[s] != nullptr) {
+                    effectiveSlotInputs[s] = StereoBufferView{
+                        synthScratchBuffers_->slotLeft(s),
+                        synthScratchBuffers_->slotRight(s)};
+                }
+            }
+        }
+    }
+
     if (mixer_ && patchStorage_ && outLeft != nullptr && outRight != nullptr && frames > 0U) {
-        mixer_->processBlock(patchStorage_->rtPatchState, slotInputs, outLeft, outRight, frames);
+        mixer_->processBlock(patchStorage_->rtPatchState, effectiveSlotInputs, outLeft, outRight, frames);
     }
 
     const uint64_t reqEpoch = requestedResetEpoch_.load(std::memory_order_acquire);

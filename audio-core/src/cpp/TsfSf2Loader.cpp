@@ -5,6 +5,12 @@
 #include <utility>
 
 namespace inpraise::audio::sf2 {
+namespace detail {
+int tsfVoiceCount(const void* font) noexcept;
+int tsfMaxVoiceCount(const void* font) noexcept;
+std::size_t tsfStructBytes() noexcept;
+std::size_t tsfVoiceStructBytes() noexcept;
+} // namespace detail
 namespace {
 
 int streamRead(void* context, void* destination, unsigned int requested) {
@@ -82,10 +88,71 @@ int LoadedSoundFont::presetIndex(int bank, int preset) const noexcept {
     return font_ ? tsf_get_presetindex(static_cast<const tsf*>(font_), bank, preset) : -1;
 }
 
+int LoadedSoundFont::voiceCount() const noexcept {
+    return detail::tsfVoiceCount(font_);
+}
+
+int LoadedSoundFont::maxVoiceCount() const noexcept {
+    return detail::tsfMaxVoiceCount(font_);
+}
+
+std::size_t LoadedSoundFont::tsfStructBytes() noexcept {
+    return detail::tsfStructBytes();
+}
+
+std::size_t LoadedSoundFont::tsfVoiceStructBytes() noexcept {
+    return detail::tsfVoiceStructBytes();
+}
+
 void LoadedSoundFont::reset() noexcept {
-    if (font_) tsf_close(static_cast<tsf*>(font_));
+    if (font_) {
+        if (budget_.valid()) {
+            ScopedTsfBudget budgetScope(budget_);
+            tsf_close(static_cast<tsf*>(font_));
+        } else {
+            tsf_close(static_cast<tsf*>(font_));
+        }
+    }
     font_ = nullptr;
     budget_ = Sf2MemoryBudget{};
+}
+
+LoadedSoundFont LoadedSoundFont::cloneWithMaxVoices(
+    int maxVoices,
+    int sampleRate,
+    const Sf2MemoryBudget& cloneBudget) const noexcept {
+    if (!font_ || !cloneBudget.valid() || sampleRate < 1 ||
+        maxVoices < kMinMaxVoicesPerSlot || maxVoices > kMaxAllowedVoicesPerSlot) {
+        return {};
+    }
+
+    tsf* copy = nullptr;
+    {
+        ScopedTsfBudget budgetScope(cloneBudget);
+        copy = tsf_copy(static_cast<tsf*>(font_));
+        if (!copy) {
+            return {};
+        }
+        tsf_set_output(copy, TSF_STEREO_UNWEAVED, sampleRate, 0.0f);
+        if (!tsf_set_max_voices(copy, maxVoices)) {
+            tsf_close(copy);
+            return {};
+        }
+    }
+    return LoadedSoundFont(copy, cloneBudget);
+}
+
+LoadedSoundFont LoadedSoundFont::rawCopyWithoutVoiceInitForTest(
+    const Sf2MemoryBudget& cloneBudget) const noexcept {
+    if (!font_ || !cloneBudget.valid()) {
+        return {};
+    }
+    tsf* copy = nullptr;
+    {
+        ScopedTsfBudget budgetScope(cloneBudget);
+        copy = tsf_copy(static_cast<tsf*>(font_));
+    }
+    return copy ? LoadedSoundFont(copy, cloneBudget) : LoadedSoundFont{};
 }
 
 SoundFontLoadResult loadSoundFont(const InputSource& source,

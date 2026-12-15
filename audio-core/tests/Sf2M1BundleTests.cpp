@@ -343,6 +343,33 @@ bool testBundleOwnershipAndAudioCoreLifecycle() {
     return ok;
 }
 
+bool testInspectTsfInstrumentBundleTypeSafety() {
+    bool ok = check(inspectTsfInstrumentBundle(nullptr) == nullptr, "null bundle rejected");
+
+    auto emptyBundle = InstrumentBundle::create(nullptr, 0U, nullptr);
+    ok = ok && check(emptyBundle != nullptr, "empty bundle created");
+    ok = ok && check(inspectTsfInstrumentBundle(emptyBundle.get()) == nullptr,
+                     "null-payload bundle rejected");
+
+    static std::atomic<int> foreignDestroyed{0};
+    foreignDestroyed.store(0);
+    struct ForeignPayload {
+        int tag{0x5A5A5A5A};
+    };
+    auto* foreignRaw = new ForeignPayload{};
+    auto foreignDestroy = [](void* p) noexcept {
+        delete static_cast<ForeignPayload*>(p);
+        foreignDestroyed.fetch_add(1);
+    };
+    auto foreignBundle = InstrumentBundle::create(foreignRaw, sizeof(ForeignPayload), foreignDestroy);
+    ok = ok && check(foreignBundle != nullptr, "foreign bundle created");
+    ok = ok && check(inspectTsfInstrumentBundle(foreignBundle.get()) == nullptr,
+                     "foreign bundle rejected by destroyer identity check");
+    foreignBundle.reset();
+    ok = ok && check(foreignDestroyed.load() == 1, "foreign bundle destroyed cleanly");
+    return ok;
+}
+
 } // namespace
 
 int main() {
@@ -352,10 +379,11 @@ int main() {
     ok = testTruncatedAndInvalidSf2AndBudgetExhaustion() && ok;
     ok = testFileChangedDetection() && ok;
     ok = testBundleOwnershipAndAudioCoreLifecycle() && ok;
+    ok = testInspectTsfInstrumentBundleTypeSafety() && ok;
     if (!ok) {
         std::fprintf(stderr, "sf2_m1_bundle_tests: FAILED\n");
         return 1;
     }
-    std::printf("All 5 sf2_m1_bundle_tests passed.\n");
+    std::printf("All 6 sf2_m1_bundle_tests passed.\n");
     return 0;
 }

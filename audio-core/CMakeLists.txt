@@ -53,6 +53,7 @@ add_library(inpraise_audio_core STATIC
     src/cpp/Sf2FileSource.cpp
     src/cpp/TsfInstrumentBundle.cpp
     src/cpp/SamplePool.cpp
+    src/cpp/SlotSynthHandle.cpp
     src/cpp/TinySoundFontImpl.cpp
 )
 
@@ -166,3 +167,55 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME tinysoundfont_parser_audit COMMAND tinysoundfont_parser_audit)
 set_tests_properties(tinysoundfont_parser_audit PROPERTIES LABELS "tsf-parser-audit")
+
+# TASK 011-C M3-0: Isolated TinySoundFont v0.9 runtime feasibility spike.
+# Measures malloc/realloc/free across tsf_copy, tsf_set_max_voices, note-on,
+# polyphony fill, voice stealing, note-off, rendering, and shutdown.
+add_executable(tsf_runtime_feasibility_spike
+    tests/TsfRuntimeFeasibilitySpike.cpp
+    src/cpp/TinySoundFontImpl.cpp
+)
+target_compile_definitions(tsf_runtime_feasibility_spike PRIVATE
+    INPRAISE_TSF_AUDIT_ALLOCATOR=1
+)
+target_include_directories(tsf_runtime_feasibility_spike PRIVATE
+    "${tinysoundfont_source_SOURCE_DIR}"
+)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(tsf_runtime_feasibility_spike PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME tsf_runtime_feasibility_spike COMMAND tsf_runtime_feasibility_spike)
+set_tests_properties(tsf_runtime_feasibility_spike PROPERTIES LABELS "tsf-m3-0-spike")
+
+# TASK 011-C M3-1A: Shared TSF lifecycle mutex, budgeted per-slot cloning,
+# maxVoiceNum copy trap regression, and clone bundle destroyer checks.
+add_executable(m3_1a_clone_lifecycle_tests
+    tests/M3_1ACloneLifecycleTests.cpp
+)
+target_link_libraries(m3_1a_clone_lifecycle_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_1a_clone_lifecycle_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_1a_clone_lifecycle_tests COMMAND m3_1a_clone_lifecycle_tests)
+
+# TASK 011-C M3-1B + M3-1C: SlotSynthHandle fixed-capacity voice engine and
+# AudioCore sample-accurate MIDI -> synthesis -> AudioMixer integration tests.
+add_executable(m3_1b_1c_synth_integration_tests
+    tests/M3_1B_1CSynthIntegrationTests.cpp
+)
+target_link_libraries(m3_1b_1c_synth_integration_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_1b_1c_synth_integration_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_1b_1c_synth_integration_tests COMMAND m3_1b_1c_synth_integration_tests)
+
+# TASK 011-C M3-1D: 44.1/48/96 kHz sample-rate validation, MIDI/render edge
+# cases (LOW-03), and repeatable desktop performance/memory baseline.
+add_executable(m3_1d_sample_rate_and_edge_tests
+    tests/M3_1DSampleRateAndEdgeTests.cpp
+)
+target_link_libraries(m3_1d_sample_rate_and_edge_tests PRIVATE inpraise_audio_core)
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(m3_1d_sample_rate_and_edge_tests PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+add_test(NAME m3_1d_sample_rate_and_edge_tests COMMAND m3_1d_sample_rate_and_edge_tests)

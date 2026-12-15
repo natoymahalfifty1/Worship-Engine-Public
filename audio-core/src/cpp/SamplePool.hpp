@@ -32,6 +32,19 @@ public:
 
     const std::string& key() const noexcept { return key_; }
     const LoadedSoundFont& soundFont() const noexcept { return soundFont_; }
+    // Leaf control-plane mutex serializing EVERY tsf_copy() and tsf_close()
+    // sharing this entry's non-atomic TSF refCount.
+    // Lock order:
+    //   SamplePool::poolMutex_ -> tsfLifecycleMutex_
+    //   AudioCore::retirementConsumerMutex_ -> tsfLifecycleMutex_
+    // Never acquire any other mutex while holding tsfLifecycleMutex_.
+    std::mutex& tsfLifecycleMutex() const noexcept { return tsfLifecycleMutex_; }
+
+    LoadedSoundFont cloneWithMaxVoices(int maxVoices,
+                                       int sampleRate,
+                                       const Sf2MemoryBudget& cloneBudget) const noexcept;
+    void closeClone(LoadedSoundFont& clone) const noexcept;
+
     // Diagnostic snapshot delta (usedAfter - usedBefore) captured during load.
     // Under concurrent loads of different keys sharing one Sf2MemoryBudget,
     // this value is approximate metadata only; actual aggregate enforcement
@@ -41,6 +54,7 @@ public:
 
 private:
     std::string key_;
+    mutable std::mutex tsfLifecycleMutex_{};
     LoadedSoundFont soundFont_;
     std::uint64_t accountedBytes_{0};
 };
@@ -117,6 +131,19 @@ public:
         SamplePoolBundlePayload::DestroyHook onDestroyHook = nullptr,
         void* onDestroyContext = nullptr) noexcept;
 
+    // M3-1A: Control/worker-thread only. Acquires an InstrumentBundle owning a
+    // dedicated preallocated TSF runtime clone sharing `key`'s immutable sample
+    // data. Both tsf_copy()/tsf_set_max_voices() and off-RT tsf_close() are
+    // serialized under SharedSampleEntry::tsfLifecycleMutex() inside an active
+    // Sf2MemoryBudget scope.
+    std::unique_ptr<inpraise::core::InstrumentBundle> acquirePreparedCloneBundle(
+        const std::string& key,
+        int maxVoices,
+        int sampleRate,
+        const Sf2MemoryBudget& cloneBudget,
+        SamplePoolBundlePayload::DestroyHook onDestroyHook = nullptr,
+        void* onDestroyContext = nullptr) noexcept;
+
     // Evicts cached entries whose only remaining owner is this SamplePool
     // (use_count() == 1). Entries still held by any queued, active, or retiring
     // InstrumentBundle remain alive until all bundles are destroyed off-RT.
@@ -132,7 +159,52 @@ private:
     std::unordered_map<std::string, std::shared_ptr<SharedSampleEntry>> entries_{};
 };
 
+// Payload owning one preallocated per-slot TSF runtime clone plus a shared_ptr
+// back to the originating SharedSampleEntry so clone destruction can always
+// acquire entry_->tsfLifecycleMutex() safely off-RT.
+class SamplePoolCloneBundlePayload {
+public:
+    using DestroyHook = void (*)(void* userContext) noexcept;
+
+    const SharedSampleEntry& entry() const noexcept { return *entry_; }
+    const LoadedSoundFont& clone() const noexcept { return clone_; }
+    LoadedSoundFont& mutableClone() noexcept { return clone_; }
+
+private:
+    friend class SamplePool;
+    friend void destroySamplePoolCloneBundlePayload(void* rawPayload) noexcept;
+
+    SamplePoolCloneBundlePayload(std::shared_ptr<const SharedSampleEntry> entry,
+                                 LoadedSoundFont&& clone,
+                                 DestroyHook hook,
+                                 void* context) noexcept
+        : entry_(std::move(entry)),
+          clone_(std::move(clone)),
+          onDestroyHook_(hook),
+          onDestroyContext_(context) {}
+
+    ~SamplePoolCloneBundlePayload() {
+        if (entry_) {
+            entry_->closeClone(clone_);
+            entry_.reset();
+        } else {
+            clone_.reset();
+        }
+        if (onDestroyHook_ != nullptr) {
+            onDestroyHook_(onDestroyContext_);
+        }
+    }
+
+    std::shared_ptr<const SharedSampleEntry> entry_;
+    LoadedSoundFont clone_;
+    DestroyHook onDestroyHook_{nullptr};
+    void* onDestroyContext_{nullptr};
+};
+
 const SamplePoolBundlePayload* inspectSamplePoolBundle(
+    const inpraise::core::InstrumentBundle* bundle) noexcept;
+
+const SamplePoolCloneBundlePayload* inspectSamplePoolCloneBundle(
     const inpraise::core::InstrumentBundle* bundle) noexcept;
 
 } // namespace inpraise::audio::sf2

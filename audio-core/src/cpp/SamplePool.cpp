@@ -10,6 +10,23 @@ void destroySamplePoolBundlePayload(void* rawPayload) noexcept {
     delete static_cast<SamplePoolBundlePayload*>(rawPayload);
 }
 
+void destroySamplePoolCloneBundlePayload(void* rawPayload) noexcept {
+    delete static_cast<SamplePoolCloneBundlePayload*>(rawPayload);
+}
+
+LoadedSoundFont SharedSampleEntry::cloneWithMaxVoices(
+    int maxVoices,
+    int sampleRate,
+    const Sf2MemoryBudget& cloneBudget) const noexcept {
+    const std::lock_guard<std::mutex> lock(tsfLifecycleMutex_);
+    return soundFont_.cloneWithMaxVoices(maxVoices, sampleRate, cloneBudget);
+}
+
+void SharedSampleEntry::closeClone(LoadedSoundFont& clone) const noexcept {
+    const std::lock_guard<std::mutex> lock(tsfLifecycleMutex_);
+    clone.reset();
+}
+
 SamplePoolLoadResult SamplePool::loadOrGetFromFile(
     const std::string& key,
     const std::string& path,
@@ -114,6 +131,56 @@ std::unique_ptr<inpraise::core::InstrumentBundle> SamplePool::acquireBundle(
     return bundle;
 }
 
+std::unique_ptr<inpraise::core::InstrumentBundle> SamplePool::acquirePreparedCloneBundle(
+    const std::string& key,
+    int maxVoices,
+    int sampleRate,
+    const Sf2MemoryBudget& cloneBudget,
+    SamplePoolBundlePayload::DestroyHook onDestroyHook,
+    void* onDestroyContext) noexcept {
+    std::shared_ptr<const SharedSampleEntry> entry;
+    {
+        // Release poolMutex_ before acquiring leaf tsfLifecycleMutex_.
+        const std::lock_guard<std::mutex> lock(poolMutex_);
+        const auto it = entries_.find(key);
+        if (it == entries_.end()) {
+            return {};
+        }
+        entry = it->second;
+    }
+
+    const std::uint64_t usedBefore = cloneBudget.valid() ? cloneBudget.snapshot().usedBytes : 0ULL;
+    LoadedSoundFont clone = entry->cloneWithMaxVoices(maxVoices, sampleRate, cloneBudget);
+    if (!clone.valid()) {
+        return {};
+    }
+    const std::uint64_t usedAfter = cloneBudget.valid() ? cloneBudget.snapshot().usedBytes : 0ULL;
+    const std::size_t accounted = static_cast<std::size_t>(
+        (usedAfter >= usedBefore) ? (usedAfter - usedBefore) : 0ULL);
+
+    SamplePoolCloneBundlePayload* payload = new (std::nothrow) SamplePoolCloneBundlePayload(
+        std::move(entry), std::move(clone), onDestroyHook, onDestroyContext);
+    if (payload == nullptr) {
+        // `entry` and `clone` were moved into the ctor args only if operator new succeeded;
+        // on failure they remain in scope and clone is closed via entry->closeClone?
+        // Clean up safely if clone is still valid.
+        if (clone.valid() && entry) {
+            entry->closeClone(clone);
+        }
+        return {};
+    }
+
+    auto bundle = inpraise::core::InstrumentBundle::create(
+        payload, accounted, &destroySamplePoolCloneBundlePayload);
+    if (!bundle) {
+        payload->onDestroyHook_ = nullptr;
+        payload->onDestroyContext_ = nullptr;
+        delete payload;
+        return {};
+    }
+    return bundle;
+}
+
 std::size_t SamplePool::evictUnused() noexcept {
     // Collect evicted entries while holding poolMutex_, then destroy their
     // underlying TSF objects OUTSIDE the lock.
@@ -161,6 +228,15 @@ const SamplePoolBundlePayload* inspectSamplePoolBundle(
         return nullptr;
     }
     return static_cast<const SamplePoolBundlePayload*>(bundle->payload());
+}
+
+const SamplePoolCloneBundlePayload* inspectSamplePoolCloneBundle(
+    const inpraise::core::InstrumentBundle* bundle) noexcept {
+    if (bundle == nullptr || bundle->payload() == nullptr ||
+        !bundle->hasDestroyer(&destroySamplePoolCloneBundlePayload)) {
+        return nullptr;
+    }
+    return static_cast<const SamplePoolCloneBundlePayload*>(bundle->payload());
 }
 
 } // namespace inpraise::audio::sf2
