@@ -55,6 +55,13 @@ The successful iOS Simulator build emitted a non-fatal warning at CoreMIDIEventO
 
 ## G. Immediate Next Action
 
+- Continue M3-3A4 on `feat/m3-3a4-regression-safety-ci`, based on accepted M3-3A3 checkpoint `59f318e28dc703327dafbee4b5fb015e2026dc0a`. Owner authorization was explicit on 2026-12-15.
+- Initial regression coverage now asserts dedicated maintenance-queue execution, representative `DispatchTimeInterval` conversions, and teardown while an actual periodic timer worker is blocked in collection and eviction.
+- Current status: IMPLEMENTATION IN PROGRESS / HOSTED CI PENDING. Run exact-head RT-safety / domain-boundary checks, Swift tests, and iPadOS / iOS Simulator SDK compile before recording CI verification.
+- Do not change `main`, merge, or begin M3-3B/M3-3C without separate explicit owner authorization.
+- Keep physical iPad validation distinct from simulator SDK compilation.
+
+
 - M3-3A3 is formally OWNER-ACCEPTED as of 2026-12-15, with exact-head hosted macOS CI passing and independent source review CONDITIONAL PASS. Preserve the three documented non-blocking test-quality follow-ups. Do not merge to `main` or start M3-3B/M3-3C without separate explicit owner authorization.
 - Do not start M3-3B or M3-3C until the owner explicitly authorizes them.
 - Continue to keep physical iPad performance, thermal, and hardware MIDI gates distinct from simulator CI.
