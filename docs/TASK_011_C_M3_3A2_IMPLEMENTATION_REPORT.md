@@ -6,7 +6,7 @@
 - **Starting HEAD:** `d95850d75dad2933af268249ee29d7643f2d4eb7` (M3-3A1 source/test checkpoint `54a37398d545c3841224ec6a04bff406a56b465c`)
 - **Source/Test Commit:** `351f46ea38fdaf37e93c568a97c4a0f545ba3545`
 - **Remediation:** Added shared `StopState` (`.notStopped → .stopping → .stopped`) and `CoreHandleOwner.performBeginStopOnce(fromTeardown:)` so public `beginStop()` and teardown `runDestroy()` share one exactly-once `cabi.beginStop(handle)` transition without holding `stateLock` across C ABI or waiting. Added `testBeginStopIsExactlyOnceAcrossPublicAndTeardownPaths` (public→teardown, teardown-only, concurrent public `beginStop()`, and teardown racing with blocked public `beginStop()`).
-- **Status:** **`IMPLEMENTED — PENDING HOSTED MACOS SWIFT CI`** (prior M3-3A2 baseline `351f46ea38fdaf37e93c568a97c4a0f545ba3545` passed Run `49482862242`).
+- **Status:** **`COMPLETE / CI-VERIFIED`** — hosted macOS `Domain Swift Tests` Run [`49486051278`](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49486051278) (`swift-domain-tests-macos`, job `152340922990`, runner `GitHub Actions 1000000432`) on exact remediated commit **`9b2732922298816c9f08409dffc38f7e19e52e72`** **`completed / success`** across all substantive steps (RT-Safety & Domain Boundary Static Checks, SwiftPM build & tests, iPadOS/iOS Simulator SDK build). *(Prior M3-3A2 baseline `351f46ea` passed Run `49482862242`.)*
 - **Note:** Raw stdout logs (individual test totals / warnings) require authenticated GitHub UI access (`403 Forbidden` unauthenticated). No local Swift/Xcode/Python toolchain was executed on Windows.
 - **Scope:** M3-3A2 only. C++ C ABI unchanged. No private repository accessed.
 
