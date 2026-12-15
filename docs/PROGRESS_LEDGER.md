@@ -46,6 +46,14 @@
 
 M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.
 
+### M3-3A4 Implementation Checkpoint
+
+- Owner explicitly authorized M3-3A4 implementation on 2026-12-15.
+- Working branch: `feat/m3-3a4-regression-safety-ci`, based on accepted M3-3A3 checkpoint `59f318e28dc703327dafbee4b5fb015e2026dc0a`; canonical `main` remains `8c58280a97ebb38e4b33eee66c92405cb6d8988a`.
+- Initial regression changes: assert C ABI collection executes on the dedicated maintenance queue; assert representative nanosecond/millisecond/seconds interval conversions; replace manual-cycle teardown coverage with a real periodic-timer collection/eviction teardown race.
+- Added an internal test-only queue-identity accessor; production render callback and C++ / C ABI remain unchanged.
+- Status: IMPLEMENTATION IN PROGRESS / HOSTED CI PENDING. Do not mark COMPLETE / CI-VERIFIED until exact-head static checks, Swift tests, and iOS Simulator SDK compile all pass. No merge to `main`; M3-3B/M3-3C remain NOT STARTED / NOT AUTHORIZED.
+
 ### M3-3A3 Independent Review Checkpoint
 
 - Exact branch HEAD `28578bb9e6262db3ec55b823a7e8446681782b77` passed `Domain Swift Tests` Run #11 (`49511719583`): RT-Safety / Domain Boundary static checks, Swift build/tests, and iPadOS / iOS Simulator SDK compile all succeeded.
