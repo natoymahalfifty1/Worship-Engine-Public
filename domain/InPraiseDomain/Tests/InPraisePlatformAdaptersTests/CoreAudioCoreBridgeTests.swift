@@ -1381,3 +1381,340 @@ final class CoreAudioCoreBridgeSf2ContractTests: XCTestCase {
         XCTAssertTrue(teardown2SawDestroyDone)
     }
 }
+
+final class CoreAudioCoreBridgeAsyncSf2Tests: XCTestCase {
+    private final class AsyncSf2FakeCABI: AudioCoreCABIProviding {
+        private var nextAddress = 0x9000
+        let lock = NSLock()
+        var loadRequests: [AudioCoreSf2LoadRequest] = []
+        var clearCalls: [UInt8] = []
+        var loadError: AudioCoreSf2Error?
+        var destroyCount = 0
+        var onLoadEntered: ((AudioCoreSf2LoadRequest) -> Void)?
+        var onClearEntered: ((UInt8) -> Void)?
+        var onDestroyEntered: (() -> Void)?
+
+        func create(format: AudioCoreFormat) -> AudioCoreOpaqueHandle? {
+            lock.lock()
+            defer { lock.unlock() }
+            nextAddress += 16
+            return OpaquePointer(bitPattern: nextAddress)
+        }
+        func destroy(_ handle: AudioCoreOpaqueHandle) {
+            onDestroyEntered?()
+            lock.lock()
+            destroyCount += 1
+            lock.unlock()
+        }
+        func atomicsLockFree(_ handle: AudioCoreOpaqueHandle) -> Bool { true }
+        func prepare(_ handle: AudioCoreOpaqueHandle, format: AudioCoreFormat) -> Bool { true }
+        func beginSession(_ handle: AudioCoreOpaqueHandle) -> UInt64 { 1 }
+        func beginStop(_ handle: AudioCoreOpaqueHandle) {}
+        func enterCallback(_ handle: AudioCoreOpaqueHandle, expectedGeneration: UInt64) -> Bool { false }
+        func leaveCallback(_ handle: AudioCoreOpaqueHandle) {}
+        func activeCallbacks(_ handle: AudioCoreOpaqueHandle) -> UInt32 { 0 }
+        func enqueueMidi(_ handle: AudioCoreOpaqueHandle, event: AudioCoreMidiWireEvent) -> Bool { true }
+        func enqueueArpCommand(_ handle: AudioCoreOpaqueHandle, command: AudioCoreArpCommand) -> Bool { true }
+        func popDispatchedMidi(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMidiWireEvent? { nil }
+        func render(_ handle: AudioCoreOpaqueHandle, buffer: AudioCoreRenderBuffer, renderDurationNs: UInt64, hostDiscontinuity: Bool) {}
+        func resetMetrics(_ handle: AudioCoreOpaqueHandle) {}
+        func getMetrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMetrics { AudioCoreMetrics() }
+
+        func loadSlotSf2(_ handle: AudioCoreOpaqueHandle, request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? {
+            lock.lock()
+            loadRequests.append(request)
+            let err = loadError
+            lock.unlock()
+            onLoadEntered?(request)
+            return err
+        }
+        func clearSlotInstrument(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8) -> Bool {
+            lock.lock()
+            clearCalls.append(slotIndex)
+            lock.unlock()
+            onClearEntered?(slotIndex)
+            return true
+        }
+        func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool { false }
+        func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int { 0 }
+        func getSf2Metrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreSf2RuntimeMetrics? { AudioCoreSf2RuntimeMetrics() }
+    }
+
+    func testAsyncLoadRunsOffCallerThreadAndFailurePreservesConfirmed() {
+        let cabi = AsyncSf2FakeCABI()
+        let loaderQueue = DispatchQueue(label: "test.m33a2.loader.basic")
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi, sf2LoaderQueue: loaderQueue) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        let callerIsMain = Thread.isMainThread
+        let done1 = DispatchSemaphore(value: 0)
+        var completionOnDifferentThread = false
+        var firstResult: AudioCoreSf2AsyncResult?
+        let req1 = AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/piano.sf2")
+
+        let (h1, s1) = bridge.submitSlotSf2Load(req1) { res in
+            completionOnDifferentThread = (Thread.isMainThread != callerIsMain) || !callerIsMain
+            firstResult = res
+            done1.signal()
+        }
+        XCTAssertNotNil(h1)
+        XCTAssertEqual(s1, .pendingAsync)
+        XCTAssertEqual(done1.wait(timeout: .now() + 2.0), .success)
+        XCTAssertTrue(completionOnDifferentThread)
+        XCTAssertEqual(firstResult?.disposition, .completed)
+        XCTAssertEqual(firstResult?.coreOutcome, .loaded)
+        XCTAssertEqual(bridge.sf2SlotState(slotIndex: 0)?.desired, req1)
+        XCTAssertEqual(bridge.sf2SlotState(slotIndex: 0)?.confirmed, req1)
+
+        // Failed subsequent load must update desired but preserve confirmed.
+        cabi.lock.lock()
+        cabi.loadError = .budgetLimit
+        cabi.lock.unlock()
+        let done2 = DispatchSemaphore(value: 0)
+        var secondResult: AudioCoreSf2AsyncResult?
+        let req2 = AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/huge.sf2")
+        let (_, s2) = bridge.submitSlotSf2Load(req2) { res in
+            secondResult = res
+            done2.signal()
+        }
+        XCTAssertEqual(s2, .pendingAsync)
+        XCTAssertEqual(done2.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(secondResult?.disposition, .completed)
+        XCTAssertEqual(secondResult?.coreOutcome, .failed(.budgetLimit))
+        XCTAssertEqual(bridge.sf2SlotState(slotIndex: 0)?.desired, req2)
+        XCTAssertEqual(bridge.sf2SlotState(slotIndex: 0)?.confirmed, req1)
+        bridge.teardown()
+    }
+
+    func testQueuedCancellationAndSupersessionSkipCAbi() {
+        let cabi = AsyncSf2FakeCABI()
+        let loaderQueue = DispatchQueue(label: "test.m33a2.loader.queue")
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi, sf2LoaderQueue: loaderQueue) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        let barrierEntered = DispatchSemaphore(value: 0)
+        let releaseBarrier = DispatchSemaphore(value: 0)
+        defer { releaseBarrier.signal() }
+
+        loaderQueue.async {
+            barrierEntered.signal()
+            releaseBarrier.wait()
+        }
+        XCTAssertEqual(barrierEntered.wait(timeout: .now() + 2.0), .success)
+
+        // Queue L1 then cancel before execution.
+        let c1Done = DispatchSemaphore(value: 0)
+        var r1: AudioCoreSf2AsyncResult?
+        let (h1, _) = bridge.submitSlotSf2Load(AudioCoreSf2LoadRequest(slotIndex: 1, utf8Path: "/tmp/cancel.sf2")) { res in
+            r1 = res
+            c1Done.signal()
+        }
+        XCTAssertEqual(h1?.cancel(), .cancelledBeforeExecution)
+        XCTAssertEqual(h1?.cancel(), .alreadyFinished)
+        XCTAssertEqual(c1Done.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(r1?.disposition, .cancelled)
+        XCTAssertEqual(r1?.coreOutcome, .notExecuted)
+
+        // Queue L2 then supersede with L3 on slot 2.
+        let c2Done = DispatchSemaphore(value: 0)
+        let c3Done = DispatchSemaphore(value: 0)
+        var r2: AudioCoreSf2AsyncResult?
+        var r3: AudioCoreSf2AsyncResult?
+        let req2 = AudioCoreSf2LoadRequest(slotIndex: 2, utf8Path: "/tmp/old.sf2")
+        let req3 = AudioCoreSf2LoadRequest(slotIndex: 2, utf8Path: "/tmp/new.sf2")
+        _ = bridge.submitSlotSf2Load(req2) { res in
+            r2 = res
+            c2Done.signal()
+        }
+        _ = bridge.submitSlotSf2Load(req3) { res in
+            r3 = res
+            c3Done.signal()
+        }
+        XCTAssertEqual(c2Done.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(r2?.disposition, .superseded)
+        XCTAssertEqual(r2?.coreOutcome, .notExecuted)
+
+        // Release barrier; only req3 may enter C ABI.
+        releaseBarrier.signal()
+        XCTAssertEqual(c3Done.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(r3?.disposition, .completed)
+        XCTAssertEqual(r3?.coreOutcome, .loaded)
+
+        cabi.lock.lock()
+        let executedPaths = cabi.loadRequests.map(\.utf8Path)
+        cabi.lock.unlock()
+        XCTAssertEqual(executedPaths, ["/tmp/new.sf2"])
+        bridge.teardown()
+    }
+
+    func testInFlightCancelAndClearOrderingPreservesWorkerCount() {
+        let cabi = AsyncSf2FakeCABI()
+        let loaderQueue = DispatchQueue(label: "test.m33a2.loader.inflight")
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi, sf2LoaderQueue: loaderQueue) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        let load1Entered = DispatchSemaphore(value: 0)
+        let releaseLoad1 = DispatchSemaphore(value: 0)
+        defer { releaseLoad1.signal() }
+
+        cabi.onLoadEntered = { req in
+            if req.utf8Path == "/tmp/l1.sf2" {
+                load1Entered.signal()
+                releaseLoad1.wait()
+            }
+        }
+
+        let r1Done = DispatchSemaphore(value: 0)
+        let clearDone = DispatchSemaphore(value: 0)
+        var r1: AudioCoreSf2AsyncResult?
+        var clearRes: AudioCoreSf2AsyncResult?
+
+        let (h1, _) = bridge.submitSlotSf2Load(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/l1.sf2")) { res in
+            r1 = res
+            r1Done.signal()
+        }
+        XCTAssertEqual(load1Entered.wait(timeout: .now() + 2.0), .success)
+
+        // In-flight cancel returns .cancelRequestedInFlight and MUST NOT decrement worker count.
+        XCTAssertEqual(h1?.cancel(), .cancelRequestedInFlight)
+        XCTAssertEqual(bridge.activeLoaderWorkerCountForTest, 1)
+
+        // Queue clear behind in-flight load.
+        _ = bridge.submitSlotSf2Clear(slotIndex: 0) { res in
+            clearRes = res
+            clearDone.signal()
+        }
+        XCTAssertEqual(bridge.activeLoaderWorkerCountForTest, 2)
+
+        releaseLoad1.signal()
+        XCTAssertEqual(r1Done.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(clearDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(r1?.disposition, .cancelled)
+        XCTAssertEqual(r1?.coreOutcome, .loaded)
+        XCTAssertEqual(clearRes?.disposition, .completed)
+        XCTAssertEqual(clearRes?.coreOutcome, .cleared)
+        XCTAssertNil(bridge.sf2SlotState(slotIndex: 0)?.desired)
+        XCTAssertNil(bridge.sf2SlotState(slotIndex: 0)?.confirmed)
+        bridge.teardown()
+    }
+
+    func testGenerationOverflowRejectsWithoutWraparound() {
+        let cabi = AsyncSf2FakeCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        bridge.setSlotGenerationForTest(slotIndex: 3, generation: UInt64.max)
+        let done = DispatchSemaphore(value: 0)
+        var captured: AudioCoreSf2AsyncResult?
+        let (handle, status) = bridge.submitSlotSf2Load(AudioCoreSf2LoadRequest(slotIndex: 3, utf8Path: "/tmp/overflow.sf2")) { res in
+            captured = res
+            done.signal()
+        }
+        XCTAssertNil(handle)
+        XCTAssertEqual(status, .rejectedGenerationExhausted)
+        XCTAssertEqual(done.wait(timeout: .now() + 1.0), .success)
+        XCTAssertEqual(captured?.coreOutcome, .failed(.invalidArg))
+        XCTAssertEqual(bridge.sf2SlotState(slotIndex: 3)?.latestGeneration, UInt64.max)
+        bridge.teardown()
+    }
+
+    func testTeardownWaitsForActiveCompletionAndRejectsAllPostTeardownOps() {
+        let cabi = AsyncSf2FakeCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization")
+            return
+        }
+        let completionEntered = DispatchSemaphore(value: 0)
+        let releaseCompletion = DispatchSemaphore(value: 0)
+        let teardownEntered = DispatchSemaphore(value: 0)
+        let destroyEntered = DispatchSemaphore(value: 0)
+        let teardownDone = DispatchSemaphore(value: 0)
+        defer { releaseCompletion.signal() }
+
+        bridge.teardownObserverForTest = { ev in
+            if ev == .enteredTearingDown { teardownEntered.signal() }
+        }
+        cabi.onDestroyEntered = { destroyEntered.signal() }
+
+        _ = bridge.submitSlotSf2Load(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2")) { _ in
+            completionEntered.signal()
+            releaseCompletion.wait()
+        }
+        XCTAssertEqual(completionEntered.wait(timeout: .now() + 2.0), .success)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.teardown()
+            teardownDone.signal()
+        }
+        XCTAssertEqual(teardownEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 0.1), .timedOut)
+
+        // Verify all 7 previously-unprotected control ops & all 7 producer methods reject cleanly post-teardown.
+        XCTAssertFalse(bridge.atomicsLockFree)
+        XCTAssertFalse(bridge.prepare(format: AudioCoreFormat()))
+        bridge.beginStop()
+        XCTAssertEqual(bridge.activeCallbackCount(), 0)
+        XCTAssertNil(bridge.popDispatchedMidi())
+        bridge.resetMetrics()
+        XCTAssertEqual(bridge.metrics(), AudioCoreMetrics())
+
+        let patch = LivePatchState()
+        XCTAssertEqual(bridge.submitPatchUpdate(patch, flags: .levels, isFadeFrame: false), .rejectedTornDown)
+        XCTAssertEqual(bridge.setChannelMix(slotIndex: 0, mix: ChannelMix()), .rejectedTornDown)
+        XCTAssertEqual(bridge.setBusMix(busIndex: 0, mix: BusMix()), .rejectedTornDown)
+        XCTAssertEqual(bridge.setSoloSlots([]), .rejectedTornDown)
+        XCTAssertEqual(bridge.setTranspose(globalTranspose: nil, slotTransposes: [:], busTransposes: [:]), .rejectedTornDown)
+        bridge.sendBatch([.noteOn(channel: 0, note: 60, velocity: 100)])
+        bridge.sendArpCommand(AudioCoreArpCommand(type: .panic))
+
+        releaseCompletion.signal()
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(teardownDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(cabi.destroyCount, 1)
+    }
+
+    func testTeardownFromLoaderQueueProducerQueueAndCompletionDoesNotDeadlock() {
+        // 1. Inside completion callback on loaderQueue.
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            let destroyed = DispatchSemaphore(value: 0)
+            cabi.onDestroyEntered = { destroyed.signal() }
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            let done = DispatchSemaphore(value: 0)
+            _ = bridge.submitSlotSf2Load(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/reenter.sf2")) { _ in
+                bridge.teardown()
+                done.signal()
+            }
+            XCTAssertEqual(done.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(destroyed.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+
+        // 2. Directly on producerQueue.
+        do {
+            let cabi = AsyncSf2FakeCABI()
+            let producerQueue = DispatchQueue(label: "test.m33a2.producer.reenter")
+            let destroyed = DispatchSemaphore(value: 0)
+            cabi.onDestroyEntered = { destroyed.signal() }
+            guard let bridge = CoreAudioCoreBridge(cabi: cabi, producerQueue: producerQueue) else {
+                XCTFail("Expected bridge initialization")
+                return
+            }
+            let done = DispatchSemaphore(value: 0)
+            producerQueue.async {
+                bridge.teardown()
+                done.signal()
+            }
+            XCTAssertEqual(done.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(destroyed.wait(timeout: .now() + 2.0), .success)
+            XCTAssertEqual(cabi.destroyCount, 1)
+        }
+    }
+}

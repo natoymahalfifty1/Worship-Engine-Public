@@ -325,6 +325,98 @@ public struct AudioCoreSf2LoadRequest: Equatable, Sendable {
     }
 }
 
+/// Unique identity for an accepted async SF2 load or clear request (M3-3A2).
+public struct AudioCoreSf2RequestID: Hashable, Sendable {
+    public let slotIndex: Int
+    public let generation: UInt64
+
+    public init(slotIndex: Int, generation: UInt64) {
+        self.slotIndex = slotIndex
+        self.generation = generation
+    }
+}
+
+/// Synchronous dispatch status returned by `submitSlotSf2Load` / `submitSlotSf2Clear`.
+public enum AudioCoreSf2DispatchStatus: Equatable, Sendable {
+    case pendingAsync
+    case rejectedInvalid(AudioCoreSf2Error)
+    case rejectedTeardown
+    case rejectedGenerationExhausted
+}
+
+/// Result of calling `AudioCoreSf2RequestHandle.cancel()`.
+public enum AudioCoreSf2CancelResult: Equatable, Sendable {
+    case cancelledBeforeExecution
+    case cancelRequestedInFlight
+    case alreadyFinished
+}
+
+/// Request-level disposition decided once at completion linearization.
+public enum AudioCoreSf2RequestDisposition: Equatable, Sendable {
+    case completed
+    case cancelled
+    case superseded
+    case cancelledOnTeardown
+}
+
+/// Actual C ABI outcome for an async SF2 request (kept distinct from disposition).
+public enum AudioCoreSf2CoreOutcome: Equatable, Sendable {
+    case notExecuted
+    case loaded
+    case cleared
+    case failed(AudioCoreSf2Error)
+}
+
+/// Final immutable completion payload delivered exactly once outside internal locks.
+public struct AudioCoreSf2AsyncResult: Equatable, Sendable {
+    public let id: AudioCoreSf2RequestID
+    public let disposition: AudioCoreSf2RequestDisposition
+    public let coreOutcome: AudioCoreSf2CoreOutcome
+
+    public init(
+        id: AudioCoreSf2RequestID,
+        disposition: AudioCoreSf2RequestDisposition,
+        coreOutcome: AudioCoreSf2CoreOutcome
+    ) {
+        self.id = id
+        self.disposition = disposition
+        self.coreOutcome = coreOutcome
+    }
+}
+
+/// Explicit handle for cancelling an accepted async SF2 request.
+public final class AudioCoreSf2RequestHandle {
+    public let id: AudioCoreSf2RequestID
+    private let cancelAction: () -> AudioCoreSf2CancelResult
+
+    init(id: AudioCoreSf2RequestID, cancelAction: @escaping () -> AudioCoreSf2CancelResult) {
+        self.id = id
+        self.cancelAction = cancelAction
+    }
+
+    @discardableResult
+    public func cancel() -> AudioCoreSf2CancelResult {
+        cancelAction()
+    }
+}
+
+/// Snapshot of a slot's desired user intent vs last C ABI-confirmed assignment.
+public struct AudioCoreSf2SlotState: Equatable, Sendable {
+    public let desired: AudioCoreSf2LoadRequest?
+    public let confirmed: AudioCoreSf2LoadRequest?
+    public let latestGeneration: UInt64
+
+    public init(
+        desired: AudioCoreSf2LoadRequest?,
+        confirmed: AudioCoreSf2LoadRequest?,
+        latestGeneration: UInt64
+    ) {
+        self.desired = desired
+        self.confirmed = confirmed
+        self.latestGeneration = latestGeneration
+    }
+}
+
 /// Narrow C ABI facade matching `audio-core/include/inpraise_audio_core.h`.
 /// Note: `wk_core_set_mod_wheel` is intentionally omitted here because bypassing `enqueueMidi`
 /// allows Mod Wheel writes to overtake queued MIDI events in `SpscMidiRing`.
@@ -400,192 +492,377 @@ public extension AudioCoreCABIProviding {
 /// - CC1 Mod Wheel is enqueued as a MIDI CC1 wire event (`0xB0 | ch, 1, value`) so it stays strictly
 ///   ordered with Note On/Off events.
 public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
-    private enum LifecycleState {
-        case active
-        case tearingDown
-        case destroyed
-    }
-
     enum TeardownObserverEvent {
         case enteredTearingDown
         case waitingForExistingTeardown
         case finishedDestroyed
     }
 
+    private enum LifecycleState {
+        case active
+        case tearingDown
+        case destroyed
+    }
+
+    private final class PendingSf2Request {
+        let id: AudioCoreSf2RequestID
+        var inFlight = false
+        var cancelRequested = false
+        var completionClaimed = false
+        var completion: ((AudioCoreSf2AsyncResult) -> Void)?
+
+        init(id: AudioCoreSf2RequestID, completion: ((AudioCoreSf2AsyncResult) -> Void)?) {
+            self.id = id
+            self.completion = completion
+        }
+    }
+
+    /// Owns teardown-critical state, worker/control/completion counters, and the C ABI handle
+    /// lifetime. Captured strongly by queued `sf2LoaderQueue` workers and async off-queue teardown
+    /// tasks so physical retirement accounting cannot be lost when the bridge shell deallocates.
+    private final class CoreHandleOwner {
+        let cabi: AudioCoreCABIProviding
+        let handle: AudioCoreOpaqueHandle
+        let stateLock = NSCondition()
+        let producerQueue: DispatchQueue
+        let sf2LoaderQueue: DispatchQueue
+        let sf2LoaderQueueKey = DispatchSpecificKey<UInt8>()
+        let producerQueueKey = DispatchSpecificKey<UInt8>()
+        let completionDepthKey = "com.inpraise.audiocore.completionDepth"
+
+        var lifecycleState: LifecycleState = .active
+        var isTornDown = false
+        var destroyStarted = false
+        var activeControlReads = 0
+        var activeLoaderWorkers = 0
+        var activeCompletions = 0
+        var latestGeneration = [UInt64](repeating: 0, count: AudioCoreSf2LoadRequest.maxSlots)
+        var desiredAssignment = [AudioCoreSf2LoadRequest?](repeating: nil, count: AudioCoreSf2LoadRequest.maxSlots)
+        var confirmedAssignment = [AudioCoreSf2LoadRequest?](repeating: nil, count: AudioCoreSf2LoadRequest.maxSlots)
+        var pendingRequests: [AudioCoreSf2RequestID: PendingSf2Request] = [:]
+        var teardownObserverForTest: ((TeardownObserverEvent) -> Void)?
+        var currentSessionGeneration: UInt64 = 0
+        var droppedOnEnqueue: UInt64 = 0
+        var droppedArpCommandsOnEnqueue: UInt64 = 0
+        var droppedPatchUpdatesOnEnqueue: UInt64 = 0
+
+        init(
+            cabi: AudioCoreCABIProviding,
+            handle: AudioCoreOpaqueHandle,
+            producerQueue: DispatchQueue,
+            sf2LoaderQueue: DispatchQueue
+        ) {
+            self.cabi = cabi
+            self.handle = handle
+            self.producerQueue = producerQueue
+            self.sf2LoaderQueue = sf2LoaderQueue
+            self.producerQueue.setSpecific(key: producerQueueKey, value: 1)
+            self.sf2LoaderQueue.setSpecific(key: sf2LoaderQueueKey, value: 1)
+        }
+
+        deinit {
+            // Destroyed must be published by the single elected destroyer before owner release.
+            precondition(lifecycleState == .destroyed, "CoreHandleOwner deallocated before destruction completed")
+        }
+
+        var isOnLoaderQueue: Bool {
+            DispatchQueue.getSpecific(key: sf2LoaderQueueKey) != nil
+        }
+
+        var isOnProducerQueue: Bool {
+            DispatchQueue.getSpecific(key: producerQueueKey) != nil
+        }
+
+        var isInsideCompletion: Bool {
+            let depth = Thread.current.threadDictionary[completionDepthKey] as? Int ?? 0
+            return depth > 0
+        }
+
+        func wakeDestroyerIfQuiescentLocked() {
+            if lifecycleState == .tearingDown &&
+                activeLoaderWorkers == 0 &&
+                activeControlReads == 0 &&
+                activeCompletions == 0 {
+                stateLock.broadcast()
+            }
+        }
+
+        func beginControlRead() -> Bool {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            guard lifecycleState == .active, !isTornDown else {
+                return false
+            }
+            activeControlReads += 1
+            return true
+        }
+
+        func endControlRead() {
+            stateLock.lock()
+            activeControlReads -= 1
+            wakeDestroyerIfQuiescentLocked()
+            stateLock.unlock()
+        }
+
+        /// Executes a claimed completion closure strictly outside `stateLock` while tracking
+        /// both `activeCompletions` and thread-local `completionDepthKey`.
+        func invokeCompletion(
+            _ closure: ((AudioCoreSf2AsyncResult) -> Void)?,
+            with result: AudioCoreSf2AsyncResult,
+            alreadyCounted: Bool = false
+        ) {
+            guard let closure else {
+                if alreadyCounted {
+                    stateLock.lock()
+                    activeCompletions -= 1
+                    wakeDestroyerIfQuiescentLocked()
+                    stateLock.unlock()
+                }
+                return
+            }
+            if !alreadyCounted {
+                stateLock.lock()
+                activeCompletions += 1
+                stateLock.unlock()
+            }
+            let dict = Thread.current.threadDictionary
+            let prevDepth = dict[completionDepthKey] as? Int ?? 0
+            dict[completionDepthKey] = prevDepth + 1
+            defer {
+                if prevDepth == 0 {
+                    dict.removeObject(forKey: completionDepthKey)
+                } else {
+                    dict[completionDepthKey] = prevDepth
+                }
+                stateLock.lock()
+                activeCompletions -= 1
+                wakeDestroyerIfQuiescentLocked()
+                stateLock.unlock()
+            }
+            closure(result)
+        }
+
+        /// Claims completion for `entry` under `stateLock` (first transition wins irreversibly).
+        /// Removes the entry from `pendingRequests` immediately to prevent closure retain cycles.
+        func claimCompletionLocked(
+            _ entry: PendingSf2Request,
+            disposition: AudioCoreSf2RequestDisposition,
+            coreOutcome: AudioCoreSf2CoreOutcome
+        ) -> ((AudioCoreSf2AsyncResult) -> Void, AudioCoreSf2AsyncResult)? {
+            guard !entry.completionClaimed else {
+                return nil
+            }
+            entry.completionClaimed = true
+            let closure = entry.completion
+            entry.completion = nil
+            pendingRequests.removeValue(forKey: entry.id)
+            guard let closure else {
+                return nil
+            }
+            activeCompletions += 1
+            return (closure, AudioCoreSf2AsyncResult(id: entry.id, disposition: disposition, coreOutcome: coreOutcome))
+        }
+
+        func requestTeardown() {
+            let unsafeToWait = isOnLoaderQueue || isOnProducerQueue || isInsideCompletion
+            var enteredTearingDownObserver: ((TeardownObserverEvent) -> Void)?
+            var waitingObserver: ((TeardownObserverEvent) -> Void)?
+            var shouldRunDestroy = false
+
+            stateLock.lock()
+            switch lifecycleState {
+            case .destroyed:
+                stateLock.unlock()
+                return
+            case .tearingDown:
+                if !destroyStarted {
+                    destroyStarted = true
+                    shouldRunDestroy = true
+                } else if !unsafeToWait {
+                    waitingObserver = teardownObserverForTest
+                }
+            case .active:
+                lifecycleState = .tearingDown
+                isTornDown = true
+                enteredTearingDownObserver = teardownObserverForTest
+                if !destroyStarted {
+                    destroyStarted = true
+                    shouldRunDestroy = true
+                }
+            }
+            stateLock.unlock()
+
+            enteredTearingDownObserver?(.enteredTearingDown)
+
+            if shouldRunDestroy {
+                if unsafeToWait {
+                    // Strong capture of `self` keeps owner alive until final destruction completes.
+                    DispatchQueue.global(qos: .utility).async {
+                        self.runDestroy()
+                    }
+                    return
+                }
+                runDestroy()
+                return
+            }
+
+            if unsafeToWait {
+                return
+            }
+
+            waitingObserver?(.waitingForExistingTeardown)
+            stateLock.lock()
+            while lifecycleState != .destroyed {
+                stateLock.wait()
+            }
+            stateLock.unlock()
+        }
+
+        private func runDestroy() {
+            stateLock.lock()
+            while activeLoaderWorkers > 0 || activeControlReads > 0 || activeCompletions > 0 {
+                stateLock.wait()
+            }
+            let finishedObserver = teardownObserverForTest
+            stateLock.unlock()
+
+            // Teardown-owned calls (must NOT acquire control-read leases).
+            cabi.beginStop(handle)
+            while cabi.activeCallbacks(handle) > 0 {
+                Thread.sleep(forTimeInterval: 0.0005)
+            }
+            producerQueue.sync {}
+            cabi.destroy(handle)
+
+            stateLock.lock()
+            lifecycleState = .destroyed
+            stateLock.broadcast()
+            stateLock.unlock()
+            finishedObserver?(.finishedDestroyed)
+        }
+    }
+
+    // Immutable copies kept directly on `self` so `renderCallback` incurs zero owner indirection / ARC.
     private let cabi: AudioCoreCABIProviding
     private let handle: AudioCoreOpaqueHandle
-    private let stateLock = NSCondition()
-    private let producerQueue: DispatchQueue
+    private let owner: CoreHandleOwner
 
-    private var lifecycleState: LifecycleState = .active
-    private var isTornDown = false
-    private var activeControlReads = 0
-    var teardownObserverForTest: ((TeardownObserverEvent) -> Void)?
-    private var currentSessionGeneration: UInt64 = 0
-    private var droppedOnEnqueue: UInt64 = 0
-    private var droppedArpCommandsOnEnqueue: UInt64 = 0
-    private var droppedPatchUpdatesOnEnqueue: UInt64 = 0
+    var teardownObserverForTest: ((TeardownObserverEvent) -> Void)? {
+        get {
+            owner.stateLock.lock()
+            defer { owner.stateLock.unlock() }
+            return owner.teardownObserverForTest
+        }
+        set {
+            owner.stateLock.lock()
+            owner.teardownObserverForTest = newValue
+            owner.stateLock.unlock()
+        }
+    }
+
+    var activeLoaderWorkerCountForTest: Int {
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.activeLoaderWorkers
+    }
+
+    func setSlotGenerationForTest(slotIndex: Int, generation: UInt64) {
+        guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else { return }
+        owner.stateLock.lock()
+        owner.latestGeneration[slotIndex] = generation
+        owner.stateLock.unlock()
+    }
 
     public init?(
         format: AudioCoreFormat = AudioCoreFormat(),
         cabi: AudioCoreCABIProviding,
-        producerQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.midi.producer", qos: .userInteractive)
+        producerQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.midi.producer", qos: .userInteractive),
+        sf2LoaderQueue: DispatchQueue = DispatchQueue(label: "com.inpraise.audiocore.sf2.loader", qos: .userInitiated)
     ) {
         guard let created = cabi.create(format: format) else {
             return nil
         }
         self.cabi = cabi
         self.handle = created
-        self.producerQueue = producerQueue
+        self.owner = CoreHandleOwner(
+            cabi: cabi,
+            handle: created,
+            producerQueue: producerQueue,
+            sf2LoaderQueue: sf2LoaderQueue
+        )
     }
 
     deinit {
-        teardown()
+        owner.requestTeardown()
     }
 
     public var atomicsLockFree: Bool {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return false }
-        return cabi.atomicsLockFree(handle)
+        guard owner.beginControlRead() else { return false }
+        defer { owner.endControlRead() }
+        return owner.cabi.atomicsLockFree(owner.handle)
     }
 
     public var sessionGeneration: UInt64 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return currentSessionGeneration
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.currentSessionGeneration
     }
 
     public var overflowDropCount: UInt64 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return droppedOnEnqueue
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.droppedOnEnqueue
     }
 
     public var arpCommandOverflowDropCount: UInt64 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return droppedArpCommandsOnEnqueue
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.droppedArpCommandsOnEnqueue
     }
 
     public var patchUpdateOverflowDropCount: UInt64 {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return droppedPatchUpdatesOnEnqueue
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return owner.droppedPatchUpdatesOnEnqueue
     }
 
     public func prepare(format: AudioCoreFormat) -> Bool {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return false }
-        return cabi.prepare(handle, format: format)
+        guard owner.beginControlRead() else { return false }
+        defer { owner.endControlRead() }
+        return owner.cabi.prepare(owner.handle, format: format)
     }
 
     @discardableResult
     public func beginSession() -> UInt64 {
-        stateLock.lock()
-        guard !isTornDown else {
-            stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
             return 0
         }
-        let gen = cabi.beginSession(handle)
-        currentSessionGeneration = gen
-        stateLock.unlock()
+        let gen = owner.cabi.beginSession(owner.handle)
+        owner.currentSessionGeneration = gen
+        owner.stateLock.unlock()
         return gen
     }
 
     public func beginStop() {
-        stateLock.lock()
-        guard !isTornDown else {
-            stateLock.unlock()
-            return
-        }
-        stateLock.unlock()
-        cabi.beginStop(handle)
+        guard owner.beginControlRead() else { return }
+        defer { owner.endControlRead() }
+        owner.cabi.beginStop(owner.handle)
     }
 
     public func activeCallbackCount() -> UInt32 {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return 0 }
-        return cabi.activeCallbacks(handle)
+        guard owner.beginControlRead() else { return 0 }
+        defer { owner.endControlRead() }
+        return owner.cabi.activeCallbacks(owner.handle)
     }
 
-    /// Control/lifecycle thread only. Must NOT be called from `renderCallback(...)` or `producerQueue`.
-    /// Closes admission immediately, waits on `stateLock` (NSCondition) for all admitted control-plane
-    /// calls to exit, drains active RT callbacks and `producerQueue`, calls `cabi.destroy(handle)`
-    /// **exactly once**, and guarantees every concurrent `teardown()` caller returns only after
-    /// `cabi.destroy(handle)` has completed.
+    /// Closes admission immediately, drains physical loader workers, control reads, completions,
+    /// RT callbacks, and `producerQueue`, and destroys `WKAudioCore` exactly once.
+    /// Safe to invoke from `sf2LoaderQueue`, `producerQueue`, or inside a completion callback
+    /// (automatically delegates waiting/destruction off-queue to avoid self-deadlock).
     public func teardown() {
-        var finishedObserver: ((TeardownObserverEvent) -> Void)?
-        stateLock.lock()
-        switch lifecycleState {
-        case .destroyed:
-            stateLock.unlock()
-            return
-        case .tearingDown:
-            let observer = teardownObserverForTest
-            if let observer {
-                stateLock.unlock()
-                observer(.waitingForExistingTeardown)
-                stateLock.lock()
-            }
-            while lifecycleState != .destroyed {
-                stateLock.wait()
-            }
-            stateLock.unlock()
-            return
-        case .active:
-            lifecycleState = .tearingDown
-            isTornDown = true
-            let observer = teardownObserverForTest
-            finishedObserver = observer
-            if let observer {
-                stateLock.unlock()
-                observer(.enteredTearingDown)
-                stateLock.lock()
-            }
-        }
-
-        while activeControlReads > 0 {
-            stateLock.wait()
-        }
-        stateLock.unlock()
-
-        cabi.beginStop(handle)
-        while cabi.activeCallbacks(handle) > 0 {
-            Thread.sleep(forTimeInterval: 0.0005)
-        }
-        producerQueue.sync {}
-        cabi.destroy(handle)
-
-        stateLock.lock()
-        lifecycleState = .destroyed
-        stateLock.broadcast()
-        stateLock.unlock()
-        finishedObserver?(.finishedDestroyed)
-    }
-
-    private func beginControlRead() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard lifecycleState == .active, !isTornDown else {
-            return false
-        }
-        activeControlReads += 1
-        return true
-    }
-
-    private func endControlRead() {
-        stateLock.lock()
-        activeControlReads -= 1
-        if activeControlReads == 0 && lifecycleState == .tearingDown {
-            stateLock.broadcast()
-        }
-        stateLock.unlock()
+        owner.requestTeardown()
     }
 
     // MARK: - MidiEventOutput (Control-Side Serialized Single Producer)
@@ -596,16 +873,16 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
 
     public func sendBatch(_ events: [MidiEvent]) {
         guard !events.isEmpty else { return }
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return }
-
-        producerQueue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else { return }
 
             for event in events {
@@ -616,49 +893,49 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
                     data2: bytes[2],
                     sampleOffset: 0
                 )
-                if !self.cabi.enqueueMidi(self.handle, event: wire) {
-                    self.stateLock.lock()
-                    self.droppedOnEnqueue += 1
-                    self.stateLock.unlock()
+                if !ownerRef.cabi.enqueueMidi(ownerRef.handle, event: wire) {
+                    ownerRef.stateLock.lock()
+                    ownerRef.droppedOnEnqueue += 1
+                    ownerRef.stateLock.unlock()
                 }
             }
         }
+        owner.stateLock.unlock()
     }
 
     /// Drains the dedicated single-producer queue synchronously (for deterministic tests and stop synchronization).
     public func flushMidiProducerSync() {
-        producerQueue.sync {}
+        owner.producerQueue.sync {}
     }
 
     /// Enqueues an arpeggiator or transport command onto the dedicated serial `producerQueue`
     /// so `SpscArpCommandRing` maintains a single-producer invariant without blocking the RT thread.
     public func sendArpCommand(_ command: AudioCoreArpCommand) {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return }
-
-        producerQueue.async { [weak self] in
-            guard let self else { return }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else { return }
 
-            if !self.cabi.enqueueArpCommand(self.handle, command: command) {
-                self.stateLock.lock()
-                self.droppedArpCommandsOnEnqueue += 1
-                self.stateLock.unlock()
+            if !ownerRef.cabi.enqueueArpCommand(ownerRef.handle, command: command) {
+                ownerRef.stateLock.lock()
+                ownerRef.droppedArpCommandsOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
         }
+        owner.stateLock.unlock()
     }
 
     public func popDispatchedMidi() -> AudioCoreMidiWireEvent? {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return nil }
-        return cabi.popDispatchedMidi(handle)
+        guard owner.beginControlRead() else { return nil }
+        defer { owner.endControlRead() }
+        return owner.cabi.popDispatchedMidi(owner.handle)
     }
 
     // MARK: - Real-Time Audio Render Thread Entry Point
@@ -680,19 +957,15 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
     }
 
     public func resetMetrics() {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return }
-        cabi.resetMetrics(handle)
+        guard owner.beginControlRead() else { return }
+        defer { owner.endControlRead() }
+        owner.cabi.resetMetrics(owner.handle)
     }
 
     public func metrics() -> AudioCoreMetrics {
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return AudioCoreMetrics() }
-        return cabi.getMetrics(handle)
+        guard owner.beginControlRead() else { return AudioCoreMetrics() }
+        defer { owner.endControlRead() }
+        return owner.cabi.getMetrics(owner.handle)
     }
 
     // MARK: - PatchRuntimeOutput (Control-Side Validated & Serialized)
@@ -707,32 +980,30 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         guard Self.isValidPatch(patch, flags: flags) else {
             return .rejectedInvalid
         }
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return .rejectedTornDown }
-
-        producerQueue.async { [weak self] in
-            guard let self else {
-                completion?(.cancelledOnTeardown)
-                return
-            }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return .rejectedTornDown
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else {
                 completion?(.cancelledOnTeardown)
                 return
             }
 
-            let ok = self.cabi.enqueuePatchUpdate(self.handle, patch: patch, flags: flags, isFadeFrame: isFadeFrame)
+            let ok = ownerRef.cabi.enqueuePatchUpdate(ownerRef.handle, patch: patch, flags: flags, isFadeFrame: isFadeFrame)
             if !ok {
-                self.stateLock.lock()
-                self.droppedPatchUpdatesOnEnqueue += 1
-                self.stateLock.unlock()
+                ownerRef.stateLock.lock()
+                ownerRef.droppedPatchUpdatesOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
             completion?(ok ? .enqueued : .droppedByCore)
         }
+        owner.stateLock.unlock()
         return .pendingAsync
     }
 
@@ -745,33 +1016,31 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         guard (0..<LivePatchState.maxSlots).contains(slotIndex), Self.isValidChannelMix(mix) else {
             return .rejectedInvalid
         }
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return .rejectedTornDown }
-
         let idx = UInt8(slotIndex)
-        producerQueue.async { [weak self] in
-            guard let self else {
-                completion?(.cancelledOnTeardown)
-                return
-            }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return .rejectedTornDown
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else {
                 completion?(.cancelledOnTeardown)
                 return
             }
 
-            let ok = self.cabi.setChannelMix(self.handle, slotIndex: idx, mix: mix)
+            let ok = ownerRef.cabi.setChannelMix(ownerRef.handle, slotIndex: idx, mix: mix)
             if !ok {
-                self.stateLock.lock()
-                self.droppedPatchUpdatesOnEnqueue += 1
-                self.stateLock.unlock()
+                ownerRef.stateLock.lock()
+                ownerRef.droppedPatchUpdatesOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
             completion?(ok ? .enqueued : .droppedByCore)
         }
+        owner.stateLock.unlock()
         return .pendingAsync
     }
 
@@ -784,33 +1053,31 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         guard (0..<LivePatchState.maxBuses).contains(busIndex), Self.isValidBusMix(mix) else {
             return .rejectedInvalid
         }
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return .rejectedTornDown }
-
         let idx = UInt8(busIndex)
-        producerQueue.async { [weak self] in
-            guard let self else {
-                completion?(.cancelledOnTeardown)
-                return
-            }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return .rejectedTornDown
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else {
                 completion?(.cancelledOnTeardown)
                 return
             }
 
-            let ok = self.cabi.setBusMix(self.handle, busIndex: idx, mix: mix)
+            let ok = ownerRef.cabi.setBusMix(ownerRef.handle, busIndex: idx, mix: mix)
             if !ok {
-                self.stateLock.lock()
-                self.droppedPatchUpdatesOnEnqueue += 1
-                self.stateLock.unlock()
+                ownerRef.stateLock.lock()
+                ownerRef.droppedPatchUpdatesOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
             completion?(ok ? .enqueued : .droppedByCore)
         }
+        owner.stateLock.unlock()
         return .pendingAsync
     }
 
@@ -826,32 +1093,30 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             }
             mask |= UInt16(1 << idx)
         }
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return .rejectedTornDown }
-
-        producerQueue.async { [weak self] in
-            guard let self else {
-                completion?(.cancelledOnTeardown)
-                return
-            }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return .rejectedTornDown
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else {
                 completion?(.cancelledOnTeardown)
                 return
             }
 
-            let ok = self.cabi.setSoloSlots(self.handle, soloSlotMask: mask)
+            let ok = ownerRef.cabi.setSoloSlots(ownerRef.handle, soloSlotMask: mask)
             if !ok {
-                self.stateLock.lock()
-                self.droppedPatchUpdatesOnEnqueue += 1
-                self.stateLock.unlock()
+                ownerRef.stateLock.lock()
+                ownerRef.droppedPatchUpdatesOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
             completion?(ok ? .enqueued : .droppedByCore)
         }
+        owner.stateLock.unlock()
         return .pendingAsync
     }
 
@@ -884,28 +1149,25 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
             busMask |= UInt8(1 << idx)
         }
 
-        stateLock.lock()
-        let tornDown = isTornDown
-        stateLock.unlock()
-        guard !tornDown else { return .rejectedTornDown }
-
         let gVal = Int8(globalTranspose ?? 0)
         let hasG = globalTranspose != nil
-        producerQueue.async { [weak self] in
-            guard let self else {
-                completion?(.cancelledOnTeardown)
-                return
-            }
-            self.stateLock.lock()
-            let stillDown = self.isTornDown
-            self.stateLock.unlock()
+        owner.stateLock.lock()
+        guard owner.lifecycleState == .active, !owner.isTornDown else {
+            owner.stateLock.unlock()
+            return .rejectedTornDown
+        }
+        let ownerRef = owner
+        owner.producerQueue.async {
+            ownerRef.stateLock.lock()
+            let stillDown = ownerRef.isTornDown
+            ownerRef.stateLock.unlock()
             guard !stillDown else {
                 completion?(.cancelledOnTeardown)
                 return
             }
 
-            let ok = self.cabi.setTranspose(
-                self.handle,
+            let ok = ownerRef.cabi.setTranspose(
+                ownerRef.handle,
                 globalTranspose: gVal,
                 hasGlobalTranspose: hasG,
                 slotTranspose: slotArray,
@@ -914,41 +1176,41 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
                 busMask: busMask
             )
             if !ok {
-                self.stateLock.lock()
-                self.droppedPatchUpdatesOnEnqueue += 1
-                self.stateLock.unlock()
+                ownerRef.stateLock.lock()
+                ownerRef.droppedPatchUpdatesOnEnqueue += 1
+                ownerRef.stateLock.unlock()
             }
             completion?(ok ? .enqueued : .droppedByCore)
         }
+        owner.stateLock.unlock()
         return .pendingAsync
     }
 
     public func tryReadAppliedPatchEpoch() -> UInt64? {
-        guard beginControlRead() else { return nil }
-        defer { endControlRead() }
-        return cabi.getMetrics(handle).appliedPatchEpoch
+        guard owner.beginControlRead() else { return nil }
+        defer { owner.endControlRead() }
+        return owner.cabi.getMetrics(owner.handle).appliedPatchEpoch
     }
 
     public func tryGetPatchSnapshot() -> (patch: LivePatchState, patchEpoch: UInt64)? {
-        guard beginControlRead() else { return nil }
-        defer { endControlRead() }
-        return cabi.tryGetPatchSnapshot(handle)
+        guard owner.beginControlRead() else { return nil }
+        defer { owner.endControlRead() }
+        return owner.cabi.tryGetPatchSnapshot(owner.handle)
     }
 
     // MARK: - SF2 Control-Plane Contract (M3-3A1; off-RT, non-UI only)
 
     /// Control-plane wrapper for `wk_core_load_slot_sf2`.
     /// Must NOT be called from the main UI thread or `renderCallback(...)`.
-    /// Async background loader queueing is scoped to M3-3A2.
     public func loadSlotSf2ControlPlane(_ request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? {
         if let validationError = request.validate() {
             return validationError
         }
-        guard beginControlRead() else {
+        guard owner.beginControlRead() else {
             return .cancelledOnTeardown
         }
-        defer { endControlRead() }
-        return cabi.loadSlotSf2(handle, request: request)
+        defer { owner.endControlRead() }
+        return owner.cabi.loadSlotSf2(owner.handle, request: request)
     }
 
     /// Control-plane wrapper for `wk_core_clear_slot_instrument`.
@@ -956,41 +1218,236 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else {
             return false
         }
-        guard beginControlRead() else {
+        guard owner.beginControlRead() else {
             return false
         }
-        defer { endControlRead() }
-        return cabi.clearSlotInstrument(handle, slotIndex: UInt8(slotIndex))
+        defer { owner.endControlRead() }
+        return owner.cabi.clearSlotInstrument(owner.handle, slotIndex: UInt8(slotIndex))
     }
 
     /// Control-plane wrapper for `wk_core_collect_retired`.
     /// Periodic off-RT retirement pumping is scoped to M3-3A3.
     @discardableResult
     public func collectRetiredInstrument() -> Bool {
-        guard beginControlRead() else {
+        guard owner.beginControlRead() else {
             return false
         }
-        defer { endControlRead() }
-        return cabi.collectRetired(handle)
+        defer { owner.endControlRead() }
+        return owner.cabi.collectRetired(owner.handle)
     }
 
     /// Control-plane wrapper for `wk_core_evict_unused_samples`.
     @discardableResult
     public func evictUnusedSamples() -> Int {
-        guard beginControlRead() else {
+        guard owner.beginControlRead() else {
             return 0
         }
-        defer { endControlRead() }
-        return cabi.evictUnusedSamples(handle)
+        defer { owner.endControlRead() }
+        return owner.cabi.evictUnusedSamples(owner.handle)
     }
 
     /// Control-plane snapshot wrapper for `wk_core_get_sf2_metrics`.
     public func tryGetSf2Metrics() -> AudioCoreSf2RuntimeMetrics? {
-        guard beginControlRead() else {
+        guard owner.beginControlRead() else {
             return nil
         }
-        defer { endControlRead() }
-        return cabi.getSf2Metrics(handle)
+        defer { owner.endControlRead() }
+        return owner.cabi.getSf2Metrics(owner.handle)
+    }
+
+    // MARK: - Asynchronous Background SF2 Loader (M3-3A2)
+
+    public func sf2SlotState(slotIndex: Int) -> AudioCoreSf2SlotState? {
+        guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else {
+            return nil
+        }
+        owner.stateLock.lock()
+        defer { owner.stateLock.unlock() }
+        return AudioCoreSf2SlotState(
+            desired: owner.desiredAssignment[slotIndex],
+            confirmed: owner.confirmedAssignment[slotIndex],
+            latestGeneration: owner.latestGeneration[slotIndex]
+        )
+    }
+
+    @discardableResult
+    public func submitSlotSf2Load(
+        _ request: AudioCoreSf2LoadRequest,
+        completion: ((AudioCoreSf2AsyncResult) -> Void)? = nil
+    ) -> (handle: AudioCoreSf2RequestHandle?, status: AudioCoreSf2DispatchStatus) {
+        if let validationError = request.validate() {
+            let id = AudioCoreSf2RequestID(slotIndex: request.slotIndex, generation: 0)
+            owner.invokeCompletion(completion, with: AudioCoreSf2AsyncResult(id: id, disposition: .completed, coreOutcome: .failed(validationError)))
+            return (nil, .rejectedInvalid(validationError))
+        }
+        return submitSlotSf2Operation(slotIndex: request.slotIndex, loadRequest: request, completion: completion)
+    }
+
+    @discardableResult
+    public func submitSlotSf2Clear(
+        slotIndex: Int,
+        completion: ((AudioCoreSf2AsyncResult) -> Void)? = nil
+    ) -> (handle: AudioCoreSf2RequestHandle?, status: AudioCoreSf2DispatchStatus) {
+        guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else {
+            let id = AudioCoreSf2RequestID(slotIndex: slotIndex, generation: 0)
+            owner.invokeCompletion(completion, with: AudioCoreSf2AsyncResult(id: id, disposition: .completed, coreOutcome: .failed(.invalidSlot)))
+            return (nil, .rejectedInvalid(.invalidSlot))
+        }
+        return submitSlotSf2Operation(slotIndex: slotIndex, loadRequest: nil, completion: completion)
+    }
+
+    private func submitSlotSf2Operation(
+        slotIndex: Int,
+        loadRequest: AudioCoreSf2LoadRequest?,
+        completion: ((AudioCoreSf2AsyncResult) -> Void)?
+    ) -> (handle: AudioCoreSf2RequestHandle?, status: AudioCoreSf2DispatchStatus) {
+        let ownerRef = owner
+        var supersededCallbacks: [((AudioCoreSf2AsyncResult) -> Void, AudioCoreSf2AsyncResult)] = []
+
+        ownerRef.stateLock.lock()
+        guard ownerRef.lifecycleState == .active, !ownerRef.isTornDown else {
+            ownerRef.stateLock.unlock()
+            let id = AudioCoreSf2RequestID(slotIndex: slotIndex, generation: 0)
+            ownerRef.invokeCompletion(completion, with: AudioCoreSf2AsyncResult(id: id, disposition: .cancelledOnTeardown, coreOutcome: .notExecuted))
+            return (nil, .rejectedTeardown)
+        }
+        guard ownerRef.latestGeneration[slotIndex] < UInt64.max else {
+            ownerRef.stateLock.unlock()
+            let id = AudioCoreSf2RequestID(slotIndex: slotIndex, generation: UInt64.max)
+            ownerRef.invokeCompletion(completion, with: AudioCoreSf2AsyncResult(id: id, disposition: .completed, coreOutcome: .failed(.invalidArg)))
+            return (nil, .rejectedGenerationExhausted)
+        }
+
+        let gen = ownerRef.latestGeneration[slotIndex] + 1
+        ownerRef.latestGeneration[slotIndex] = gen
+        ownerRef.desiredAssignment[slotIndex] = loadRequest
+
+        // Supersede any queued (not yet in-flight) requests on the same slot.
+        let queuedToSupersede = ownerRef.pendingRequests.values.filter {
+            $0.id.slotIndex == slotIndex && !$0.inFlight && !$0.completionClaimed
+        }
+        for stale in queuedToSupersede {
+            if let claimed = ownerRef.claimCompletionLocked(stale, disposition: .superseded, coreOutcome: .notExecuted) {
+                supersededCallbacks.append(claimed)
+            }
+        }
+
+        let id = AudioCoreSf2RequestID(slotIndex: slotIndex, generation: gen)
+        let entry = PendingSf2Request(id: id, completion: completion)
+        ownerRef.pendingRequests[id] = entry
+        ownerRef.activeLoaderWorkers += 1
+        ownerRef.stateLock.unlock()
+
+        for (cb, res) in supersededCallbacks {
+            ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+        }
+
+        let reqHandle = AudioCoreSf2RequestHandle(id: id) {
+            ownerRef.stateLock.lock()
+            guard !entry.completionClaimed else {
+                ownerRef.stateLock.unlock()
+                return .alreadyFinished
+            }
+            entry.cancelRequested = true
+            if entry.inFlight {
+                ownerRef.stateLock.unlock()
+                return .cancelRequestedInFlight
+            }
+            let claimed = ownerRef.claimCompletionLocked(entry, disposition: .cancelled, coreOutcome: .notExecuted)
+            ownerRef.stateLock.unlock()
+            if let (cb, res) = claimed {
+                ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+            }
+            return .cancelledBeforeExecution
+        }
+
+        // Capture `ownerRef` strongly so physical worker retirement is always accounted for.
+        ownerRef.sf2LoaderQueue.async {
+            defer {
+                ownerRef.stateLock.lock()
+                ownerRef.activeLoaderWorkers -= 1
+                ownerRef.wakeDestroyerIfQuiescentLocked()
+                ownerRef.stateLock.unlock()
+            }
+
+            ownerRef.stateLock.lock()
+            if entry.completionClaimed {
+                ownerRef.stateLock.unlock()
+                return
+            }
+            if ownerRef.lifecycleState != .active || ownerRef.isTornDown {
+                let claimed = ownerRef.claimCompletionLocked(entry, disposition: .cancelledOnTeardown, coreOutcome: .notExecuted)
+                ownerRef.stateLock.unlock()
+                if let (cb, res) = claimed {
+                    ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+                }
+                return
+            }
+            if entry.cancelRequested {
+                let claimed = ownerRef.claimCompletionLocked(entry, disposition: .cancelled, coreOutcome: .notExecuted)
+                ownerRef.stateLock.unlock()
+                if let (cb, res) = claimed {
+                    ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+                }
+                return
+            }
+            if entry.id.generation < ownerRef.latestGeneration[slotIndex] {
+                let claimed = ownerRef.claimCompletionLocked(entry, disposition: .superseded, coreOutcome: .notExecuted)
+                ownerRef.stateLock.unlock()
+                if let (cb, res) = claimed {
+                    ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+                }
+                return
+            }
+
+            entry.inFlight = true
+            ownerRef.activeControlReads += 1
+            ownerRef.stateLock.unlock()
+
+            let outcome: AudioCoreSf2CoreOutcome
+            if let req = loadRequest {
+                if let err = ownerRef.cabi.loadSlotSf2(ownerRef.handle, request: req) {
+                    outcome = .failed(err)
+                } else {
+                    outcome = .loaded
+                }
+            } else {
+                let cleared = ownerRef.cabi.clearSlotInstrument(ownerRef.handle, slotIndex: UInt8(slotIndex))
+                outcome = cleared ? .cleared : .failed(.queueFull)
+            }
+
+            ownerRef.stateLock.lock()
+            ownerRef.activeControlReads -= 1
+            switch outcome {
+            case .loaded:
+                ownerRef.confirmedAssignment[slotIndex] = loadRequest
+            case .cleared:
+                ownerRef.confirmedAssignment[slotIndex] = nil
+            case .failed, .notExecuted:
+                break // Never erase or overwrite confirmedAssignment on failure.
+            }
+
+            let disposition: AudioCoreSf2RequestDisposition
+            if ownerRef.lifecycleState != .active || ownerRef.isTornDown {
+                disposition = .cancelledOnTeardown
+            } else if entry.cancelRequested {
+                disposition = .cancelled
+            } else if entry.id.generation < ownerRef.latestGeneration[slotIndex] {
+                disposition = .superseded
+            } else {
+                disposition = .completed
+            }
+
+            let claimed = ownerRef.claimCompletionLocked(entry, disposition: disposition, coreOutcome: outcome)
+            ownerRef.wakeDestroyerIfQuiescentLocked()
+            ownerRef.stateLock.unlock()
+
+            if let (cb, res) = claimed {
+                ownerRef.invokeCompletion(cb, with: res, alreadyCounted: true)
+            }
+        }
+
+        return (reqHandle, .pendingAsync)
     }
 
     // MARK: - Pre-ABI Validation Helpers

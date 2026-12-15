@@ -36,7 +36,8 @@
 - **iOS Simulator SDK build:** BUILD SUCCEEDED.
 - **Overall exact-head macOS CI:** COMPLETED / SUCCESS.
 - **M3-3A1:** COMPLETE / CI-VERIFIED.
-- **TASK 011-C M3-3A2, M3-3A3, M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
+- **TASK 011-C M3-3A2:** IMPLEMENTED — PENDING HOSTED MACOS CI (owner authorized; `docs/TASK_011_C_M3_3A2_IMPLEMENTATION_REPORT.md`).
+- **TASK 011-C M3-3A3, M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
 
 ## E. M3-3A1 Scope Completed
 
@@ -53,8 +54,8 @@ The successful iOS Simulator build emitted a non-fatal warning at CoreMIDIEventO
 
 ## G. Immediate Next Action
 
-- Resume from the public main branch and this ledger.
-- Do not start M3-3A2 or another later milestone until the owner explicitly authorizes it.
+- Resume from public `main` after verifying the exact-head `Domain Swift Tests` CI run for M3-3A2.
+- Do not start M3-3A3 or another later milestone until the owner explicitly authorizes it.
 - Continue to keep physical iPad performance, thermal, and hardware MIDI gates distinct from simulator CI.
 
 ## H. New Session Instruction
