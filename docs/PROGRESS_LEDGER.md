@@ -46,13 +46,16 @@
 
 M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.
 
-### M3-3A4 Implementation Checkpoint
+### M3-3A4 Implementation and Owner Acceptance Checkpoint
 
-- Owner explicitly authorized M3-3A4 implementation on 2026-12-15.
+- Owner explicitly authorized M3-3A4 implementation on 2026-12-15 and formally accepted it on 2026-12-15 with the non-blocking test-quality finding documented.
 - Working branch: `feat/m3-3a4-regression-safety-ci`, based on accepted M3-3A3 checkpoint `59f318e28dc703327dafbee4b5fb015e2026dc0a`; canonical `main` remains `8c58280a97ebb38e4b33eee66c92405cb6d8988a`.
 - Initial regression changes: assert C ABI collection executes on the dedicated maintenance queue; assert representative nanosecond/millisecond/seconds interval conversions; replace manual-cycle teardown coverage with a real periodic-timer collection/eviction teardown race.
 - Added an internal test-only queue-identity accessor; production render callback and C++ / C ABI remain unchanged.
-- Status: IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED on exact tested implementation/workflow commit `9525994217f97df730e40bcf32285c238cdb9221`. Documentation-only commits followed; CI evidence remains bound to the tested implementation/workflow commit above. `Domain Swift Tests` Run #13 (ID `49548415677`) completed SUCCESS using `macos-15-intel`; RT-Safety / Domain Boundary checks, Swift build/tests, and iPadOS / iOS Simulator SDK compile all passed. The earlier `macos-latest` attempts were cancelled before any steps ran (runner allocation; not code failures). No merge to `main`; M3-3B/M3-3C remain NOT STARTED / NOT AUTHORIZED.
+- Independent audit: CONDITIONAL PASS; no blocking source defect found. Verified render callback unchanged, no C++ / C ABI changes, maintenance queue identity assertion, interval conversion boundaries, and timer-driven teardown lifetime lease.
+- Non-blocking finding A4-01: the timer-driven teardown test should synchronize on `teardownObserverForTest`'s `.enteredTearingDown` event before asserting maintenance admission rejection. This is a test-determinism follow-up, not a demonstrated production defect.
+- Formal owner acceptance: 2026-12-15 — “I formally accept M3-3A4 with the non-blocking test-quality finding documented.” Status: OWNER-ACCEPTED with A4-01 retained as a documented non-blocking follow-up.
+- Status: IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED on exact tested implementation/workflow commit `9525994217f97df730e40bcf32285c238cdb9221`. Documentation-only commits followed; CI evidence remains bound to the tested implementation/workflow commit above. `Domain Swift Tests` Run #13 (ID `49548415677`) completed SUCCESS using `macos-15-intel`; RT-Safety / Domain Boundary checks, Swift build/tests, and iPadOS / iOS Simulator SDK compile all passed. The earlier `macos-latest` attempts were cancelled before any steps ran (runner allocation; not code failures). No merge to `main`; PR #1 remains draft and unmerged. M3-3B/M3-3C remain NOT STARTED / NOT AUTHORIZED and require separate explicit owner authorization.
 
 ### M3-3A3 Independent Review Checkpoint
 
