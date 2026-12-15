@@ -17,8 +17,8 @@ Portable C++17 real-time audio core, Swift domain models, and Apple platform ada
 ## Current Validation State
 
 - Audio Core C++17 Tests: verified successful on main at the preceding baseline; see docs/PROGRESS_LEDGER.md for the exact commit and run.
-- M3-3A1 Swift bridge contract: source/static review passed and the public sync is now on main; exact-head macOS Swift CI is pending until the Domain Swift Tests workflow completes successfully.
-- Do not treat static review, a queued run, or a runner-capacity cancellation as a successful test run.
+- M3-3A1 Swift bridge contract: COMPLETE / CI-VERIFIED on commit 54a37398d545c3841224ec6a04bff406a56b465c; Domain Swift Tests run 49460866934 passed (RT-safety PASS, 105 Swift tests / 0 failures, iOS Simulator build succeeded).
+- A non-fatal existing Swift warning remains at CoreMIDIEventOutput.swift:111; it did not fail the build or tests.
 
 ## Validation Commands (macOS)
 

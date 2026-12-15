@@ -12,10 +12,15 @@
 
 ## Current Verified Checkpoint
 
-- **Baseline before the M3-3A1 sync:** main at 1b784ea89c569c539ff8978ce2ed2b7ef2431501.
-- **Audio Core C++17 CI:** PASS at that baseline, GitHub Actions run [49445627298](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49445627298). The run completed successfully.
-- **M3-3A1 public source sync:** The reviewed Swift bridge and test changes are included in this update on main. The public Domain Swift Tests workflow must pass on the resulting exact commit before M3-3A1 is marked CI-verified.
-- **Domain CI commands:** python3 scripts/check_rt_safety.py, swift test --verbose, and xcodebuild -scheme InPraiseDomain-Package -destination 'generic/platform=iOS Simulator' build.
+- **Current main commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
+- **M3-3A1 exact-head macOS CI:** PASS — [Domain Swift Tests run 49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934), on the exact current source commit.
+  - RT-Safety and Domain Boundary Static Checks: SUCCESS.
+  - Swift package tests: **105 tests, 0 failures**.
+  - iOS Simulator SDK build: **BUILD SUCCEEDED**.
+  - Overall workflow: COMPLETED / SUCCESS.
+- **Audio Core C++17 CI:** PASS at the unchanged C++ baseline 1b784ea89c569c539ff8978ce2ed2b7ef2431501 — [run 49445627298](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49445627298).
+- **Known non-fatal compiler warning:** CoreMIDIEventOutput.swift:111 compares a non-optional MIDIEventPacket pointer to nil. The warning did not fail the M3-3A1 Swift tests or iOS Simulator build; track separately for cleanup.
+- **M3-3A1 result:** COMPLETE / CI-VERIFIED on exact commit 54a37398d545c3841224ec6a04bff406a56b465c.
 
 ## TASK 011-C — SoundFont Loader & Sample Ownership
 
@@ -24,8 +29,8 @@
 | M1 | COMPLETE / CI-VERIFIED | Public macOS run 49321200317 |
 | M2 | COMPLETE / CI-VERIFIED | Public macOS run 49418068372, attempt 2 |
 | M3-0 through M3-1E | COMPLETE / CI-VERIFIED | Public main checkpoint 3792c281; run 49433296290 |
-| M3-2A through M3-2D | COMPLETE / CI-VERIFIED | Public main baseline 1b784ea; Audio Core run 49445627298 |
-| M3-3A1 | STATIC REVIEW PASS / PUBLIC MACOS SWIFT CI PENDING | Typed Swift SF2 bridge contract and teardown serialization synced here; exact-head Domain Swift Tests must pass |
+| M3-2A through M3-2D | COMPLETE / CI-VERIFIED | Public baseline 1b784ea; Audio Core run 49445627298 |
+| M3-3A1 | COMPLETE / CI-VERIFIED | Exact-head Domain Swift run 49460866934 on 54a37398; 105 tests, 0 failures; RT-safety and iOS Simulator build passed |
 | M3-3A2, M3-3A3, M3-3B, M3-3C | NOT STARTED / NOT AUTHORIZED | Do not begin without explicit owner authorization |
 
 M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.

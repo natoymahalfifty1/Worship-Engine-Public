@@ -3,8 +3,8 @@
 - **Date:** 2026-12-15
 - **Repository:** natoymahalfifty1/Worship-Engine-Public
 - **Branch:** main
-- **Status:** **STATIC REVIEW PASS — EXACT-HEAD PUBLIC MACOS SWIFT CI PENDING**
-- **Scope:** Swift platform-adapter bridge and its XCTest coverage. No C++ source or public C ABI changes are part of this milestone.
+- **Source/Test Commit:** 54a37398d545c3841224ec6a04bff406a56b465c
+- **Status:** **COMPLETE / CI-VERIFIED**
 
 ## 1. Files Synchronized
 
@@ -52,4 +52,16 @@ The final reviewed source hashes recorded during review are:
 - CoreAudioCoreBridge.swift: CC351BD1D48F8DEE4BADB9F4ED9B880F4EED1B48B34B54953CAE43A8D7368F9B
 - CoreAudioCoreBridgeTests.swift: D08942A3BBBD2CC6CFFBA140E0AE81DB116055D87F111ACB70F6A3FFC361BA41
 
-Static review passed. The exact-head public macOS Domain Swift workflow is the remaining validation gate; do not mark this milestone CI-verified until the RT-safety script, Swift tests, and iOS Simulator SDK build all pass on the same commit.
+## 6. Exact-Head Public macOS CI
+
+- **Workflow:** Domain Swift Tests
+- **Run:** [49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934)
+- **Tested commit:** 54a37398d545c3841224ec6a04bff406a56b465c
+- RT-Safety and Domain Boundary Static Checks: **SUCCESS**.
+- Swift package tests: **105 tests executed, 0 failures**.
+- iOS Simulator SDK build: **BUILD SUCCEEDED**.
+- Overall workflow: **COMPLETED / SUCCESS**.
+
+A non-fatal existing warning remains at CoreMIDIEventOutput.swift:111: a non-optional MIDIEventPacket pointer is compared with nil. It did not fail this workflow and is tracked separately.
+
+M3-3A1 is COMPLETE / CI-VERIFIED. This does not authorize M3-3A2 or close physical-device gates.

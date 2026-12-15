@@ -40,4 +40,4 @@ Worship-Engine separates pure domain logic, Apple platform adapters, and portabl
 - The control-plane API maps to the existing C ABI for loading a SoundFont into a slot, clearing a slot, collecting retired instruments, evicting unused samples, and reading runtime metrics.
 - These operations are control-plane only and are not called from the real-time render callback.
 - Teardown closes new control-read admission, waits for admitted control calls to finish, drains callback/producer work, and destroys the underlying handle once. Concurrent teardown callers wait for the destroyed state.
-- M3-3A1 has passed static review. Exact-head public macOS Swift CI remains the required verification gate.
+- M3-3A1 passed static review and exact-head public macOS Swift CI on commit 54a37398d545c3841224ec6a04bff406a56b465c (run 49460866934): RT-safety checks passed, 105 Swift tests passed with zero failures, and the iOS Simulator SDK build succeeded.

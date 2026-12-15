@@ -3,7 +3,8 @@
 - **Date:** 2026-12-15
 - **Repository:** natoymahalfifty1/Worship-Engine-Public
 - **Branch:** main
-- **Status:** **STATIC REVIEW PASS — EXACT-HEAD PUBLIC MACOS SWIFT CI PENDING**
+- **Source/Test Commit:** 54a37398d545c3841224ec6a04bff406a56b465c
+- **Status:** **COMPLETE / CI-VERIFIED**
 
 ## 1. Teardown Concurrency Defect
 
@@ -39,11 +40,23 @@ Semaphore releases are retained in test cleanup so an assertion failure does not
 - Reconciled the final source/test checkpoint and its checksums in the implementation record.
 - Confirmed the bridge's control-plane operations remain outside the real-time render callback and preserve the existing MIDI producer ordering.
 
-## 5. Validation Boundary
+## 5. Exact-Head Public macOS Validation
+
+- **Workflow:** Domain Swift Tests
+- **Run:** [49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934)
+- **Tested commit:** 54a37398d545c3841224ec6a04bff406a56b465c
+- RT-safety checks: PASS.
+- Swift tests: **105 executed, 0 failures**.
+- iOS Simulator SDK build: **BUILD SUCCEEDED**.
+- Overall workflow: **COMPLETED / SUCCESS**.
+
+A non-fatal warning remains at CoreMIDIEventOutput.swift:111. It did not fail the M3-3A1 validation and is not part of the M3-3A1 code changes.
+
+## 6. Validation Boundary
 
 - Static source review: PASS.
 - git diff --check: PASS in the implementation workflow.
-- Exact-head public macOS Swift CI: PENDING.
+- Exact-head public macOS Swift CI: PASS.
 - Physical iPad audio-host and MIDI validation: separate open product gates.
 
-M3-3A2, M3-3A3, M3-3B, and M3-3C remain NOT STARTED / NOT AUTHORIZED.
+M3-3A1 is COMPLETE / CI-VERIFIED. M3-3A2, M3-3A3, M3-3B, and M3-3C remain NOT STARTED / NOT AUTHORIZED.

@@ -26,16 +26,18 @@
 7. Do not force-push, reset, clean, or delete untracked analysis/build data.
 8. Do not begin a later milestone until its prerequisite gates and owner authorization are satisfied.
 
-## D. Current Checkpoint
+## D. Current Verified Checkpoint
 
-- Public main baseline before the M3-3A1 sync: 1b784ea89c569c539ff8978ce2ed2b7ef2431501.
-- Audio Core C++17 Tests run 49445627298 completed successfully on that baseline.
-- M3-3A1 reviewed Swift bridge implementation and tests are now included in this repository's main branch update.
-- M3-3A1 status: **STATIC REVIEW PASS — EXACT-HEAD PUBLIC MACOS SWIFT CI PENDING**.
-- The required Domain Swift workflow must execute the RT-safety script, swift test --verbose, and iOS Simulator SDK build on the exact updated commit.
-- TASK 011-C M3-3A2, M3-3A3, M3-3B, and M3-3C remain NOT STARTED / NOT AUTHORIZED.
+- **Source/test commit:** 54a37398d545c3841224ec6a04bff406a56b465c.
+- **CI workflow:** Domain Swift Tests, run [49460866934](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49460866934).
+- **RT-Safety and Domain Boundary Static Checks:** SUCCESS.
+- **Swift tests:** 105 executed, 0 failures.
+- **iOS Simulator SDK build:** BUILD SUCCEEDED.
+- **Overall exact-head macOS CI:** COMPLETED / SUCCESS.
+- **M3-3A1:** COMPLETE / CI-VERIFIED.
+- **TASK 011-C M3-3A2, M3-3A3, M3-3B, M3-3C:** NOT STARTED / NOT AUTHORIZED.
 
-## E. M3-3A1 Scope Already Implemented
+## E. M3-3A1 Scope Completed
 
 - Typed Swift mirror for SF2 error codes and runtime metrics.
 - Validated SF2 load request with bounds checks before C ABI narrowing conversions.
@@ -44,13 +46,16 @@
 - In-flight control calls drain before the C ABI handle is destroyed exactly once.
 - Deterministic semaphore-driven concurrency test verifies concurrent teardown callers wait for completion.
 
-## F. Immediate Next Action
+## F. Known Warning
 
-1. Inspect the Domain Swift Tests run associated with the exact current main commit.
-2. Verify the RT-safety check, all Swift tests, and iOS Simulator SDK compile independently from the run summary/logs.
-3. If any step fails, diagnose only the failing step; do not start M3-3A2 as a workaround.
-4. Update the progress ledger and this handoff with the exact result and run URL.
+The successful iOS Simulator build emitted a non-fatal warning at CoreMIDIEventOutput.swift:111 because a non-optional MIDIEventPacket pointer is compared with nil. It did not fail the workflow; track as a separate cleanup item.
 
-## G. New Session Instruction
+## G. Immediate Next Action
+
+- Resume from the public main branch and this ledger.
+- Do not start M3-3A2 or another later milestone until the owner explicitly authorizes it.
+- Continue to keep physical iPad performance, thermal, and hardware MIDI gates distinct from simulator CI.
+
+## H. New Session Instruction
 
 When asked to resume, read this file and PROGRESS_LEDGER.md first, then inspect the exact current public main commit and its workflow runs. Do not ask the owner to repeat repository identity, constraints, or previously supplied task status.

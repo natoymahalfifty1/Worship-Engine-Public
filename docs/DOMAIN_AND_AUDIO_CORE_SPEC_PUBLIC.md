@@ -46,4 +46,4 @@ The Swift CoreAudioCoreBridge provides typed request validation and typed error/
 
 ## 5. Current Verification Boundary
 
-M3-3A1 has passed source/static review. The required exact-head macOS validation remains the combination of the RT-safety checker, Swift package tests, and the generic iOS Simulator SDK build. Physical iPad performance and hardware MIDI gates are not proven by simulator CI.
+M3-3A1 passed exact-head public macOS validation on commit 54a37398d545c3841224ec6a04bff406a56b465c, Domain Swift Tests run 49460866934: RT-safety checker passed, 105 Swift tests ran with zero failures, and the generic iOS Simulator SDK build succeeded. Physical iPad performance and hardware MIDI gates are not proven by simulator CI.
