@@ -1,8 +1,8 @@
 # TASK 011-C M3-3A4 — Regression Tests, RT-Safety Audit, and Hosted macOS CI
 
-**Status:** `IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED`  
+**Status:** `IMPLEMENTATION COMPLETE / HOSTED CI-VERIFIED / INDEPENDENT REVIEW CONDITIONAL PASS / OWNER-ACCEPTED`  
 **Tested implementation/workflow commit:** `9525994217f97df730e40bcf32285c238cdb9221`  
-**Current branch HEAD after documentation-only commits:** `4c2bbac0bc316fe0ffb5950fd94ac525045d53b8`  
+**Branch HEAD before this owner-acceptance documentation update:** `9c3ad1510b70087b5788aa80a73e197e0ec37f79`  
 **Canonical Repository:** `natoymahalfifty1/Worship-Engine-Public`  
 **Working Branch:** `feat/m3-3a4-regression-safety-ci`  
 **Base Checkpoint:** `59f318e28dc703327dafbee4b5fb015e2026dc0a` (M3-3A3 owner-accepted feature checkpoint)  
@@ -65,13 +65,12 @@ The exact final M3-3A4 commit passed all steps in `Domain Swift Tests`:
 
 Record exact commit SHA, workflow run ID, and per-step result. A cancelled runner allocation with zero executed steps is neither a test failure nor a pass.
 
-## 5. Acceptance Gate
+## 5. Independent Review and Owner Acceptance
 
-M3-3A4 implementation and hosted CI gate are complete. Before any formal owner acceptance, retain the following review gate:
-- All regression tests compile and pass.
-- RT-safety / domain-boundary static checks pass.
-- iPadOS / iOS Simulator SDK compile succeeds.
-- Exact-head hosted macOS CI is completed successfully.
-- A read-only source/test review confirms no render callback, C++ / C ABI, or ownership/teardown regression.
+- Independent audit decision: **CONDITIONAL PASS**. No blocking production/source defect was found.
+- Verified unchanged render callback body; no C++ files or C ABI declarations changed; queue identity assertion checks the dedicated maintenance queue; interval conversion assertions cover nanoseconds, milliseconds, sub-nanosecond rounding, and the capped seconds boundary; periodic timer teardown test exercises collection and eviction while the worker retains its lifetime lease.
+- Non-blocking finding **A4-01 — teardown-test synchronization**: `testTeardownWaitsForPeriodicTimerCollectionAndEvictionCycle` should wait for the `teardownObserverForTest` `.enteredTearingDown` event before asserting that maintenance admission is rejected. This removes a timing dependency between the asynchronous teardown request and the admission assertion. The finding concerns test determinism, not a demonstrated production lifecycle defect.
+- **Formal owner acceptance:** On 2026-12-15, the owner stated: “I formally accept M3-3A4 with the non-blocking test-quality finding documented.” The owner accepted the milestone with A4-01 retained as a documented non-blocking follow-up.
+- Acceptance does not authorize merge to `main`, remediation work, M3-3B, or M3-3C. Each remains subject to separate authorization.
 
 No physical iPad validation is claimed by this milestone. M3-3B and M3-3C remain separate, unauthorized milestones.
