@@ -1,0 +1,57 @@
+# Progress Ledger — Worship-Engine
+
+**Last updated:** 2026-12-15
+
+## Canonical Working Repository
+
+- **Repository:** natoymahalfifty1/Worship-Engine-Public
+- **Default branch:** main
+- **Authority:** This repository is the single canonical working repository for project source, tests, documentation, task tracking, and CI evidence.
+- **Policy:** Do not maintain a second synchronized development repository. All new work and validation belong here.
+- **Distribution boundary:** Retain the Proprietary / All Rights Reserved license and the public-sanitized source/documentation boundary.
+
+## Current Verified Checkpoint
+
+- **Baseline before the M3-3A1 sync:** main at 1b784ea89c569c539ff8978ce2ed2b7ef2431501.
+- **Audio Core C++17 CI:** PASS at that baseline, GitHub Actions run [49445627298](https://github.com/natoymahalfifty1/Worship-Engine-Public/actions/runs/49445627298). The run completed successfully.
+- **M3-3A1 public source sync:** The reviewed Swift bridge and test changes are included in this update on main. The public Domain Swift Tests workflow must pass on the resulting exact commit before M3-3A1 is marked CI-verified.
+- **Domain CI commands:** python3 scripts/check_rt_safety.py, swift test --verbose, and xcodebuild -scheme InPraiseDomain-Package -destination 'generic/platform=iOS Simulator' build.
+
+## TASK 011-C — SoundFont Loader & Sample Ownership
+
+| Milestone | Status | Evidence / Boundary |
+|---|---|---|
+| M1 | COMPLETE / CI-VERIFIED | Public macOS run 49321200317 |
+| M2 | COMPLETE / CI-VERIFIED | Public macOS run 49418068372, attempt 2 |
+| M3-0 through M3-1E | COMPLETE / CI-VERIFIED | Public main checkpoint 3792c281; run 49433296290 |
+| M3-2A through M3-2D | COMPLETE / CI-VERIFIED | Public main baseline 1b784ea; Audio Core run 49445627298 |
+| M3-3A1 | STATIC REVIEW PASS / PUBLIC MACOS SWIFT CI PENDING | Typed Swift SF2 bridge contract and teardown serialization synced here; exact-head Domain Swift Tests must pass |
+| M3-3A2, M3-3A3, M3-3B, M3-3C | NOT STARTED / NOT AUTHORIZED | Do not begin without explicit owner authorization |
+
+M3-3A1 includes the typed SF2 error/request/metrics model, five control-plane bridge operations, in-flight control-read lifetime protection, and deterministic teardown-race tests. The C++ C ABI is unchanged by this Swift bridge stage.
+
+## TASK 012 — Live Patch, Recall, Mixer, and Integration Work
+
+- TASK 012-A3 Phase 1: CI-VERIFIED on public commit 86732ec; Domain Swift run 48912543816.
+- TASK 012-A Phase 2: CI-VERIFIED; Audio Core run 48918677014.
+- TASK 012-A Phase 3: CI-VERIFIED on public commit 115565a; Domain Swift run 48969333946 and Audio Core run 48966162448.
+- TASK 012-B2: final standalone technical audit recorded as PASS in TASK_012_B2_FINAL_AUDIT.md. This is an audit result, not a claim that all product gates are closed.
+- TASK 012-C1: independent integration audit decision recorded as GO in TASK_012_C1_INDEPENDENT_AUDIT.md; continue to respect the documented phase scope.
+- TASK 012-D: a previous hosted macOS run was cancelled before any steps executed due to runner capacity. Do not count that as a code/test failure or as a successful validation; rerun evidence is still required.
+
+## Open Product / Hardware Gates
+
+- **G-01:** Physical iPad audio-host performance, memory, and thermal validation.
+- **G-02:** libmp3lame LGPL compliance review; the library is not bundled.
+- **G-03:** Android runtime reference-capture coverage.
+- **G-04:** Physical USB MIDI validation.
+
+Simulator CI and desktop CTest do not close physical-device gates.
+
+## Verification Rules
+
+1. A task is COMPLETE / CI-VERIFIED only when the required exact commit has a successful run and every required step passed.
+2. A cancelled runner allocation with zero steps is neither a test failure nor a pass.
+3. Static review is not a substitute for compilation, tests, or physical-device validation.
+4. Preserve public-sanitized documentation and code comments. Do not reintroduce private analysis artifacts or source-derived evidence into this repository.
+5. Update this ledger and SESSION_HANDOFF.md at every material task checkpoint.

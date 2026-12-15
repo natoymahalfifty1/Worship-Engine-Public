@@ -14,7 +14,7 @@ Worship-Engine separates pure domain logic, Apple platform adapters, and portabl
    - **Runtime Coordinators (`Runtime/`):** Connects domain state machines to abstract `MidiEventOutput`, `PresetStateStore`, and `FadeClock` interfaces without importing Apple audio frameworks.
 
 2. **Apple Platform Adapters (`domain/InPraiseDomain/Sources/InPraisePlatformAdapters/`)**
-   - **CoreAudioCoreBridge:** Wraps the opaque C ABI handle (`WKAudioCore`), serializes control-plane MIDI and arpeggiator commands onto a dedicated serial `DispatchQueue`, and exposes a lock-free `renderCallback` entry point.
+   - **CoreAudioCoreBridge:** Wraps the opaque C ABI handle (WKAudioCore), serializes control-plane MIDI and arpeggiator commands onto a dedicated serial queue, exposes a lock-free renderCallback entry point, and provides off-real-time SF2 load/clear/retire/evict/metrics operations. Teardown uses explicit lifecycle state and condition-variable coordination so in-flight control reads drain before the C ABI handle is destroyed exactly once.
    - **AudioCoreHostAdapter:** Coordinates `RemoteIO` or `AVAudioEngine` host backends with session-generation gating and callback quiescence on stop/teardown.
    - **CoreMIDI & Persistence:** `CoreMIDIInputAdapter`, `CoreMIDIEventOutput`, `TransportBeatAdapter`, and `PersistentPresetStateStorage`.
 
@@ -22,7 +22,7 @@ Worship-Engine separates pure domain logic, Apple platform adapters, and portabl
    - **Lifecycle & Session Gate:** Generation-gated `enterCallback` / `leaveCallback` tracking and quiescent `prepare` / `shutdown` reclamation.
    - **Lock-Free Control-to-RT Queues:** Preallocated single-producer / single-consumer rings (`SpscMidiRing<1024>`, `SpscRing<ArpCommand, 512>`) merge-drained in producer `enqueueSeq` order inside `AudioCore::render()`.
    - **Sample-Accurate Transport & Arpeggiator (`TransportAndArp`):** Advances beat position and generates sample-offset-ordered MIDI events within each render quantum.
-   - **SoundFont Boundary (`Sf2InputValidator`, `ImmutableSf2Input`, `Sf2MemoryBudget`, `TsfSf2Loader`):** Validates SF2 structure against an immutable source snapshot and enforces a caller-injected allocation budget around TinySoundFont v0.9 (MIT).
+   - **SoundFont & Slot Runtime:** Validates SF2 structure against an immutable source snapshot, enforces a caller-injected allocation budget, owns the sample pool and slot-synth resources, and exposes bounded control-plane lifecycle operations.
    - **Metrics Publication:** Single-writer seqlock (`CoreMetricsSnapshot`) for lock-free control-thread telemetry.
 
 ---
@@ -31,4 +31,13 @@ Worship-Engine separates pure domain logic, Apple platform adapters, and portabl
 
 - **Audio Render Thread:** Zero heap allocations, zero mutexes, zero blocking I/O, and zero Objective-C/Swift runtime calls inside `wk_core_render` and `CoreAudioCoreBridge.renderCallback`.
 - **Control Plane:** Serializes producer writes via `producerQueue` (Swift) and `producerMutex_` (C++), keeping locks strictly off the audio thread.
-- **Current Scope Note:** The C++17 core currently implements lifecycle, transport, arpeggiator scheduling, and SF2 input/budget boundaries; multi-channel mixing, DSP effects, and voice synthesis are planned subsequent stages.
+- **Current Scope Note:** The portable core includes lifecycle, transport and arpeggiator scheduling, SF2 memory/ownership boundaries, slot-synthesis integration, and mixer/control-plane functionality. Physical iPad host performance, thermal behavior, and hardware MIDI validation remain separate product gates.
+
+
+## 3. SF2 Control Plane & Bridge Lifecycle (M3-3A1)
+
+- The Swift bridge exposes typed SF2 errors, runtime metrics, and a validated load request.
+- The control-plane API maps to the existing C ABI for loading a SoundFont into a slot, clearing a slot, collecting retired instruments, evicting unused samples, and reading runtime metrics.
+- These operations are control-plane only and are not called from the real-time render callback.
+- Teardown closes new control-read admission, waits for admitted control calls to finish, drains callback/producer work, and destroys the underlying handle once. Concurrent teardown callers wait for the destroyed state.
+- M3-3A1 has passed static review. Exact-head public macOS Swift CI remains the required verification gate.

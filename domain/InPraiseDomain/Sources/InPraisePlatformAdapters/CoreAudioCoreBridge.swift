@@ -217,6 +217,114 @@ public struct AudioCoreMetrics: Equatable, Sendable {
 
 public typealias AudioCoreOpaqueHandle = OpaquePointer
 
+/// Swift mirror of `WKSf2Error` in `audio-core/include/inpraise_audio_core.h`.
+public enum AudioCoreSf2Error: Error, Equatable, Sendable {
+    case invalidArg
+    case invalidSlot
+    case fileNotFound
+    case invalidSf2
+    case budgetLimit
+    case presetNotFound
+    case queueFull
+    case shutdown
+    case cloneFailed
+    case cancelledOnTeardown
+    case unknown(UInt32)
+
+    /// Returns `nil` when `cCode == 0` (`WK_SF2_OK`).
+    public init?(cCode: UInt32) {
+        switch cCode {
+        case 0: return nil
+        case 1: self = .invalidArg
+        case 2: self = .invalidSlot
+        case 3: self = .fileNotFound
+        case 4: self = .invalidSf2
+        case 5: self = .budgetLimit
+        case 6: self = .presetNotFound
+        case 7: self = .queueFull
+        case 8: self = .shutdown
+        case 9: self = .cloneFailed
+        default: self = .unknown(cCode)
+        }
+    }
+}
+
+/// Swift mirror of `WKSf2RuntimeMetrics` in `audio-core/include/inpraise_audio_core.h`.
+public struct AudioCoreSf2RuntimeMetrics: Equatable, Sendable {
+    public var budgetLimitBytes: UInt64
+    public var budgetUsedBytes: UInt64
+    public var budgetPeakBytes: UInt64
+    public var samplePoolEntryCount: UInt32
+    public var activeVoiceCount: UInt32
+
+    public init(
+        budgetLimitBytes: UInt64 = 0,
+        budgetUsedBytes: UInt64 = 0,
+        budgetPeakBytes: UInt64 = 0,
+        samplePoolEntryCount: UInt32 = 0,
+        activeVoiceCount: UInt32 = 0
+    ) {
+        self.budgetLimitBytes = budgetLimitBytes
+        self.budgetUsedBytes = budgetUsedBytes
+        self.budgetPeakBytes = budgetPeakBytes
+        self.samplePoolEntryCount = samplePoolEntryCount
+        self.activeVoiceCount = activeVoiceCount
+    }
+}
+
+/// Validated control-plane request for `wk_core_load_slot_sf2`.
+public struct AudioCoreSf2LoadRequest: Equatable, Sendable {
+    public static let maxSlots = 16
+    public static let minMaxVoices = 1
+    public static let maxAllowedVoices = 64
+
+    public var slotIndex: Int
+    public var utf8Path: String
+    public var bank: Int
+    public var preset: Int
+    public var maxVoices: Int
+    public var channelMask: UInt16
+    public var transposeSemitones: Int
+
+    public init(
+        slotIndex: Int,
+        utf8Path: String,
+        bank: Int = 0,
+        preset: Int = 0,
+        maxVoices: Int = 16,
+        channelMask: UInt16 = 0xFFFF,
+        transposeSemitones: Int = 0
+    ) {
+        self.slotIndex = slotIndex
+        self.utf8Path = utf8Path
+        self.bank = bank
+        self.preset = preset
+        self.maxVoices = maxVoices
+        self.channelMask = channelMask
+        self.transposeSemitones = transposeSemitones
+    }
+
+    public func validate() -> AudioCoreSf2Error? {
+        guard (0..<Self.maxSlots).contains(slotIndex) else {
+            return .invalidSlot
+        }
+        guard !utf8Path.isEmpty, !utf8Path.utf8.contains(0) else {
+            return .invalidArg
+        }
+        guard bank >= 0, bank <= Int(Int32.max),
+              preset >= 0, preset <= Int(Int32.max) else {
+            return .invalidArg
+        }
+        guard (Self.minMaxVoices...Self.maxAllowedVoices).contains(maxVoices) else {
+            return .invalidArg
+        }
+        guard (Int(Int8.min)...Int(Int8.max)).contains(transposeSemitones) else {
+            return .invalidArg
+        }
+        return nil
+    }
+}
+
 /// Narrow C ABI facade matching `audio-core/include/inpraise_audio_core.h`.
 /// Note: `wk_core_set_mod_wheel` is intentionally omitted here because bypassing `enqueueMidi`
 /// allows Mod Wheel writes to overtake queued MIDI events in `SpscMidiRing`.
@@ -250,9 +358,19 @@ public protocol AudioCoreCABIProviding: AnyObject {
         busMask: UInt8
     ) -> Bool
     func tryGetPatchSnapshot(_ handle: AudioCoreOpaqueHandle) -> (patch: LivePatchState, patchEpoch: UInt64)?
+    func loadSlotSf2(_ handle: AudioCoreOpaqueHandle, request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error?
+    func clearSlotInstrument(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8) -> Bool
+    func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool
+    func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int
+    func getSf2Metrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreSf2RuntimeMetrics?
 }
 
 public extension AudioCoreCABIProviding {
+    func loadSlotSf2(_ handle: AudioCoreOpaqueHandle, request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? { .shutdown }
+    func clearSlotInstrument(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8) -> Bool { false }
+    func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool { false }
+    func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int { 0 }
+    func getSf2Metrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreSf2RuntimeMetrics? { nil }
     func enqueuePatchUpdate(_ handle: AudioCoreOpaqueHandle, patch: LivePatchState, flags: PatchUpdateFlags, isFadeFrame: Bool) -> Bool { false }
     func setChannelMix(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8, mix: ChannelMix) -> Bool { false }
     func setBusMix(_ handle: AudioCoreOpaqueHandle, busIndex: UInt8, mix: BusMix) -> Bool { false }
@@ -282,13 +400,27 @@ public extension AudioCoreCABIProviding {
 /// - CC1 Mod Wheel is enqueued as a MIDI CC1 wire event (`0xB0 | ch, 1, value`) so it stays strictly
 ///   ordered with Note On/Off events.
 public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
+    private enum LifecycleState {
+        case active
+        case tearingDown
+        case destroyed
+    }
+
+    enum TeardownObserverEvent {
+        case enteredTearingDown
+        case waitingForExistingTeardown
+        case finishedDestroyed
+    }
+
     private let cabi: AudioCoreCABIProviding
     private let handle: AudioCoreOpaqueHandle
-    private let stateLock = NSLock()
+    private let stateLock = NSCondition()
     private let producerQueue: DispatchQueue
 
+    private var lifecycleState: LifecycleState = .active
     private var isTornDown = false
     private var activeControlReads = 0
+    var teardownObserverForTest: ((TeardownObserverEvent) -> Void)?
     private var currentSessionGeneration: UInt64 = 0
     private var droppedOnEnqueue: UInt64 = 0
     private var droppedArpCommandsOnEnqueue: UInt64 = 0
@@ -382,24 +514,46 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         return cabi.activeCallbacks(handle)
     }
 
-    /// Waits on the control thread for active control-plane reads, active RT callbacks, and the serial
-    /// producer queue to drain before destroying the owned `WKAudioCore` handle.
+    /// Control/lifecycle thread only. Must NOT be called from `renderCallback(...)` or `producerQueue`.
+    /// Closes admission immediately, waits on `stateLock` (NSCondition) for all admitted control-plane
+    /// calls to exit, drains active RT callbacks and `producerQueue`, calls `cabi.destroy(handle)`
+    /// **exactly once**, and guarantees every concurrent `teardown()` caller returns only after
+    /// `cabi.destroy(handle)` has completed.
     public func teardown() {
+        var finishedObserver: ((TeardownObserverEvent) -> Void)?
         stateLock.lock()
-        if isTornDown {
+        switch lifecycleState {
+        case .destroyed:
             stateLock.unlock()
             return
-        }
-        isTornDown = true
-        stateLock.unlock()
-
-        while true {
-            stateLock.lock()
-            let pendingReads = activeControlReads
+        case .tearingDown:
+            let observer = teardownObserverForTest
+            if let observer {
+                stateLock.unlock()
+                observer(.waitingForExistingTeardown)
+                stateLock.lock()
+            }
+            while lifecycleState != .destroyed {
+                stateLock.wait()
+            }
             stateLock.unlock()
-            if pendingReads == 0 { break }
-            Thread.sleep(forTimeInterval: 0.0005)
+            return
+        case .active:
+            lifecycleState = .tearingDown
+            isTornDown = true
+            let observer = teardownObserverForTest
+            finishedObserver = observer
+            if let observer {
+                stateLock.unlock()
+                observer(.enteredTearingDown)
+                stateLock.lock()
+            }
         }
+
+        while activeControlReads > 0 {
+            stateLock.wait()
+        }
+        stateLock.unlock()
 
         cabi.beginStop(handle)
         while cabi.activeCallbacks(handle) > 0 {
@@ -407,6 +561,31 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
         }
         producerQueue.sync {}
         cabi.destroy(handle)
+
+        stateLock.lock()
+        lifecycleState = .destroyed
+        stateLock.broadcast()
+        stateLock.unlock()
+        finishedObserver?(.finishedDestroyed)
+    }
+
+    private func beginControlRead() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard lifecycleState == .active, !isTornDown else {
+            return false
+        }
+        activeControlReads += 1
+        return true
+    }
+
+    private func endControlRead() {
+        stateLock.lock()
+        activeControlReads -= 1
+        if activeControlReads == 0 && lifecycleState == .tearingDown {
+            stateLock.broadcast()
+        }
+        stateLock.unlock()
     }
 
     // MARK: - MidiEventOutput (Control-Side Serialized Single Producer)
@@ -745,35 +924,73 @@ public final class CoreAudioCoreBridge: MidiEventOutput, PatchRuntimeOutput {
     }
 
     public func tryReadAppliedPatchEpoch() -> UInt64? {
-        stateLock.lock()
-        guard !isTornDown else {
-            stateLock.unlock()
-            return nil
-        }
-        activeControlReads += 1
-        stateLock.unlock()
-        defer {
-            stateLock.lock()
-            activeControlReads -= 1
-            stateLock.unlock()
-        }
+        guard beginControlRead() else { return nil }
+        defer { endControlRead() }
         return cabi.getMetrics(handle).appliedPatchEpoch
     }
 
     public func tryGetPatchSnapshot() -> (patch: LivePatchState, patchEpoch: UInt64)? {
-        stateLock.lock()
-        guard !isTornDown else {
-            stateLock.unlock()
+        guard beginControlRead() else { return nil }
+        defer { endControlRead() }
+        return cabi.tryGetPatchSnapshot(handle)
+    }
+
+    // MARK: - SF2 Control-Plane Contract (M3-3A1; off-RT, non-UI only)
+
+    /// Control-plane wrapper for `wk_core_load_slot_sf2`.
+    /// Must NOT be called from the main UI thread or `renderCallback(...)`.
+    /// Async background loader queueing is scoped to M3-3A2.
+    public func loadSlotSf2ControlPlane(_ request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? {
+        if let validationError = request.validate() {
+            return validationError
+        }
+        guard beginControlRead() else {
+            return .cancelledOnTeardown
+        }
+        defer { endControlRead() }
+        return cabi.loadSlotSf2(handle, request: request)
+    }
+
+    /// Control-plane wrapper for `wk_core_clear_slot_instrument`.
+    public func clearSlotInstrument(slotIndex: Int) -> Bool {
+        guard (0..<AudioCoreSf2LoadRequest.maxSlots).contains(slotIndex) else {
+            return false
+        }
+        guard beginControlRead() else {
+            return false
+        }
+        defer { endControlRead() }
+        return cabi.clearSlotInstrument(handle, slotIndex: UInt8(slotIndex))
+    }
+
+    /// Control-plane wrapper for `wk_core_collect_retired`.
+    /// Periodic off-RT retirement pumping is scoped to M3-3A3.
+    @discardableResult
+    public func collectRetiredInstrument() -> Bool {
+        guard beginControlRead() else {
+            return false
+        }
+        defer { endControlRead() }
+        return cabi.collectRetired(handle)
+    }
+
+    /// Control-plane wrapper for `wk_core_evict_unused_samples`.
+    @discardableResult
+    public func evictUnusedSamples() -> Int {
+        guard beginControlRead() else {
+            return 0
+        }
+        defer { endControlRead() }
+        return cabi.evictUnusedSamples(handle)
+    }
+
+    /// Control-plane snapshot wrapper for `wk_core_get_sf2_metrics`.
+    public func tryGetSf2Metrics() -> AudioCoreSf2RuntimeMetrics? {
+        guard beginControlRead() else {
             return nil
         }
-        activeControlReads += 1
-        stateLock.unlock()
-        defer {
-            stateLock.lock()
-            activeControlReads -= 1
-            stateLock.unlock()
-        }
-        return cabi.tryGetPatchSnapshot(handle)
+        defer { endControlRead() }
+        return cabi.getSf2Metrics(handle)
     }
 
     // MARK: - Pre-ABI Validation Helpers
@@ -1421,6 +1638,51 @@ public final class LiveInPraiseCoreCABI: AudioCoreCABIProviding {
             arpeggiator: b.hasArpeggiator ? fromCArpParams(b.arpeggiator) : nil,
             midiTransposer: b.hasMidiTransposer ? MidiTransposerParams(enabled: b.midiTransposer.enabled) : nil,
             transpose: b.hasTranspose ? Int(b.transpose) : nil
+        )
+    }
+
+    public func loadSlotSf2(_ handle: AudioCoreOpaqueHandle, request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? {
+        if let validationError = request.validate() {
+            return validationError
+        }
+        let code: WKSf2Error = request.utf8Path.withCString { cPath in
+            wk_core_load_slot_sf2(
+                handle,
+                UInt8(request.slotIndex),
+                cPath,
+                Int32(request.bank),
+                Int32(request.preset),
+                Int32(request.maxVoices),
+                request.channelMask,
+                Int8(request.transposeSemitones)
+            )
+        }
+        return AudioCoreSf2Error(cCode: code.rawValue)
+    }
+
+    public func clearSlotInstrument(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8) -> Bool {
+        wk_core_clear_slot_instrument(handle, slotIndex)
+    }
+
+    public func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool {
+        wk_core_collect_retired(handle)
+    }
+
+    public func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int {
+        Int(clamping: wk_core_evict_unused_samples(handle))
+    }
+
+    public func getSf2Metrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreSf2RuntimeMetrics? {
+        var cMetrics = WKSf2RuntimeMetrics()
+        guard wk_core_get_sf2_metrics(handle, &cMetrics) else {
+            return nil
+        }
+        return AudioCoreSf2RuntimeMetrics(
+            budgetLimitBytes: cMetrics.budgetLimitBytes,
+            budgetUsedBytes: cMetrics.budgetUsedBytes,
+            budgetPeakBytes: cMetrics.budgetPeakBytes,
+            samplePoolEntryCount: cMetrics.samplePoolEntryCount,
+            activeVoiceCount: cMetrics.activeVoiceCount
         )
     }
 }

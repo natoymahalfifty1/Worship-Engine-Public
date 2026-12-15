@@ -1125,3 +1125,259 @@ private final class DoubleCallbackInvalidPatchOutputStub: PatchRuntimeOutput {
     }
     func tryReadAppliedPatchEpoch() -> UInt64? { nil }
 }
+
+private final class FakeSf2ControlPlaneCABI: AudioCoreCABIProviding {
+    private var nextAddress: Int = 0x5000
+    var sf2LoadResult: AudioCoreSf2Error? = nil
+    var lastLoadRequest: AudioCoreSf2LoadRequest?
+    var clearedSlots: [UInt8] = []
+    var collectCalls = 0
+    var collectReturns = false
+    var evictReturn = 0
+    var sf2Metrics: AudioCoreSf2RuntimeMetrics? = AudioCoreSf2RuntimeMetrics(
+        budgetLimitBytes: 512 * 1024 * 1024,
+        budgetUsedBytes: 1024,
+        budgetPeakBytes: 2048,
+        samplePoolEntryCount: 1,
+        activeVoiceCount: 4
+    )
+    var destroyed = false
+    var onLoadEntered: (() -> Void)?
+    var onDestroyEntered: (() -> Void)?
+
+    func create(format: AudioCoreFormat) -> AudioCoreOpaqueHandle? {
+        nextAddress += 16
+        return OpaquePointer(bitPattern: nextAddress)
+    }
+    func destroy(_ handle: AudioCoreOpaqueHandle) {
+        onDestroyEntered?()
+        destroyed = true
+    }
+    func atomicsLockFree(_ handle: AudioCoreOpaqueHandle) -> Bool { true }
+    func prepare(_ handle: AudioCoreOpaqueHandle, format: AudioCoreFormat) -> Bool { true }
+    func beginSession(_ handle: AudioCoreOpaqueHandle) -> UInt64 { 1 }
+    func beginStop(_ handle: AudioCoreOpaqueHandle) {}
+    func enterCallback(_ handle: AudioCoreOpaqueHandle, expectedGeneration: UInt64) -> Bool { false }
+    func leaveCallback(_ handle: AudioCoreOpaqueHandle) {}
+    func activeCallbacks(_ handle: AudioCoreOpaqueHandle) -> UInt32 { 0 }
+    func enqueueMidi(_ handle: AudioCoreOpaqueHandle, event: AudioCoreMidiWireEvent) -> Bool { true }
+    func enqueueArpCommand(_ handle: AudioCoreOpaqueHandle, command: AudioCoreArpCommand) -> Bool { true }
+    func popDispatchedMidi(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMidiWireEvent? { nil }
+    func render(_ handle: AudioCoreOpaqueHandle, buffer: AudioCoreRenderBuffer, renderDurationNs: UInt64, hostDiscontinuity: Bool) {}
+    func resetMetrics(_ handle: AudioCoreOpaqueHandle) {}
+    func getMetrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreMetrics { AudioCoreMetrics() }
+
+    func loadSlotSf2(_ handle: AudioCoreOpaqueHandle, request: AudioCoreSf2LoadRequest) -> AudioCoreSf2Error? {
+        lastLoadRequest = request
+        onLoadEntered?()
+        return sf2LoadResult
+    }
+    func clearSlotInstrument(_ handle: AudioCoreOpaqueHandle, slotIndex: UInt8) -> Bool {
+        clearedSlots.append(slotIndex)
+        return true
+    }
+    func collectRetired(_ handle: AudioCoreOpaqueHandle) -> Bool {
+        collectCalls += 1
+        return collectReturns
+    }
+    func evictUnusedSamples(_ handle: AudioCoreOpaqueHandle) -> Int {
+        evictReturn
+    }
+    func getSf2Metrics(_ handle: AudioCoreOpaqueHandle) -> AudioCoreSf2RuntimeMetrics? {
+        sf2Metrics
+    }
+}
+
+final class CoreAudioCoreBridgeSf2ContractTests: XCTestCase {
+    func testSf2ErrorCodeMapping() {
+        XCTAssertNil(AudioCoreSf2Error(cCode: 0))
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 1), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 2), .invalidSlot)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 3), .fileNotFound)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 4), .invalidSf2)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 5), .budgetLimit)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 6), .presetNotFound)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 7), .queueFull)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 8), .shutdown)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 9), .cloneFailed)
+        XCTAssertEqual(AudioCoreSf2Error(cCode: 99), .unknown(99))
+    }
+
+    func testSf2LoadRequestValidation() {
+        XCTAssertNil(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/piano.sf2", bank: 0, preset: 0, maxVoices: 16, channelMask: 0x0001, transposeSemitones: 0).validate())
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: -1, utf8Path: "/tmp/a.sf2").validate(), .invalidSlot)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 16, utf8Path: "/tmp/a.sf2").validate(), .invalidSlot)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "").validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "bad\0path").validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", bank: -1).validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", preset: -1).validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", maxVoices: 0).validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", maxVoices: 65).validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", transposeSemitones: -129).validate(), .invalidArg)
+        XCTAssertEqual(AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/a.sf2", transposeSemitones: 128).validate(), .invalidArg)
+    }
+
+    func testSf2ControlPlaneContractAndTeardownSafety() {
+        let cabi = FakeSf2ControlPlaneCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization to succeed")
+            return
+        }
+
+        // Invalid request rejected before reaching C ABI.
+        XCTAssertEqual(bridge.loadSlotSf2ControlPlane(AudioCoreSf2LoadRequest(slotIndex: 16, utf8Path: "/tmp/a.sf2")), .invalidSlot)
+        XCTAssertNil(cabi.lastLoadRequest)
+
+        let valid = AudioCoreSf2LoadRequest(slotIndex: 2, utf8Path: "/tmp/pad.sf2", bank: 1, preset: 3, maxVoices: 24, channelMask: 0x0004, transposeSemitones: -12)
+        XCTAssertNil(bridge.loadSlotSf2ControlPlane(valid))
+        XCTAssertEqual(cabi.lastLoadRequest, valid)
+
+        cabi.sf2LoadResult = .budgetLimit
+        XCTAssertEqual(bridge.loadSlotSf2ControlPlane(valid), .budgetLimit)
+
+        XCTAssertTrue(bridge.clearSlotInstrument(slotIndex: 2))
+        XCTAssertFalse(bridge.clearSlotInstrument(slotIndex: 16))
+        XCTAssertEqual(cabi.clearedSlots, [2])
+
+        cabi.collectReturns = true
+        XCTAssertTrue(bridge.collectRetiredInstrument())
+        XCTAssertEqual(cabi.collectCalls, 1)
+
+        cabi.evictReturn = 3
+        XCTAssertEqual(bridge.evictUnusedSamples(), 3)
+
+        let metrics = bridge.tryGetSf2Metrics()
+        XCTAssertEqual(metrics?.budgetLimitBytes, 512 * 1024 * 1024)
+        XCTAssertEqual(metrics?.budgetUsedBytes, 1024)
+        XCTAssertEqual(metrics?.budgetPeakBytes, 2048)
+        XCTAssertEqual(metrics?.samplePoolEntryCount, 1)
+        XCTAssertEqual(metrics?.activeVoiceCount, 4)
+
+        bridge.teardown()
+        XCTAssertTrue(cabi.destroyed)
+        XCTAssertEqual(bridge.loadSlotSf2ControlPlane(valid), .cancelledOnTeardown)
+        XCTAssertFalse(bridge.clearSlotInstrument(slotIndex: 0))
+        XCTAssertFalse(bridge.collectRetiredInstrument())
+        XCTAssertEqual(bridge.evictUnusedSamples(), 0)
+        XCTAssertNil(bridge.tryGetSf2Metrics())
+    }
+
+    func testConcurrentTeardownWaitsForInFlightSf2LoadAndDestroysExactlyOnce() {
+        let cabi = FakeSf2ControlPlaneCABI()
+        guard let bridge = CoreAudioCoreBridge(cabi: cabi) else {
+            XCTFail("Expected bridge initialization to succeed")
+            return
+        }
+
+        let loadEntered = DispatchSemaphore(value: 0)
+        let releaseLoad = DispatchSemaphore(value: 0)
+        let enteredTearingDown = DispatchSemaphore(value: 0)
+        let waitingForTeardown = DispatchSemaphore(value: 0)
+        let finishedDestroyed = DispatchSemaphore(value: 0)
+        let destroyEntered = DispatchSemaphore(value: 0)
+        let releaseDestroy = DispatchSemaphore(value: 0)
+        let destroyCountLock = NSLock()
+        var destroyCount = 0
+        var destroyCompleted = false
+
+        // Always release blocked worker threads even if an assertion fails early.
+        // Do not nil `teardownObserverForTest` here while a background teardown may read it;
+        // `bridge` is local to this test and the observer does not retain `bridge`.
+        defer {
+            releaseLoad.signal()
+            releaseDestroy.signal()
+        }
+
+        bridge.teardownObserverForTest = { event in
+            switch event {
+            case .enteredTearingDown:
+                enteredTearingDown.signal()
+            case .waitingForExistingTeardown:
+                waitingForTeardown.signal()
+            case .finishedDestroyed:
+                finishedDestroyed.signal()
+            }
+        }
+        cabi.onLoadEntered = {
+            loadEntered.signal()
+            releaseLoad.wait()
+        }
+        cabi.onDestroyEntered = {
+            destroyCountLock.lock()
+            destroyCount += 1
+            destroyCountLock.unlock()
+            destroyEntered.signal()
+            releaseDestroy.wait()
+            destroyCountLock.lock()
+            destroyCompleted = true
+            destroyCountLock.unlock()
+        }
+
+        let valid = AudioCoreSf2LoadRequest(slotIndex: 0, utf8Path: "/tmp/in_flight.sf2")
+        let loadDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            XCTAssertNil(bridge.loadSlotSf2ControlPlane(valid))
+            loadDone.signal()
+        }
+
+        // 1. Deterministically confirm the fake C ABI load is executing.
+        XCTAssertEqual(loadEntered.wait(timeout: .now() + 2.0), .success)
+
+        // 2. Start first teardown caller and deterministically confirm admission closed (.tearingDown).
+        let teardown1Done = DispatchSemaphore(value: 0)
+        let teardown2Done = DispatchSemaphore(value: 0)
+        var teardown1SawDestroyDone = false
+        var teardown2SawDestroyDone = false
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.teardown()
+            destroyCountLock.lock()
+            teardown1SawDestroyDone = destroyCompleted
+            destroyCountLock.unlock()
+            teardown1Done.signal()
+        }
+        XCTAssertEqual(enteredTearingDown.wait(timeout: .now() + 2.0), .success)
+
+        // 3. Start second concurrent teardown caller and deterministically confirm it entered the wait path.
+        DispatchQueue.global(qos: .userInitiated).async {
+            bridge.teardown()
+            destroyCountLock.lock()
+            teardown2SawDestroyDone = destroyCompleted
+            destroyCountLock.unlock()
+            teardown2Done.signal()
+        }
+        XCTAssertEqual(waitingForTeardown.wait(timeout: .now() + 2.0), .success)
+
+        // 4. Only after admission closure is deterministically proven, verify all 5 SF2 ops are rejected.
+        XCTAssertEqual(bridge.loadSlotSf2ControlPlane(valid), .cancelledOnTeardown)
+        XCTAssertFalse(bridge.clearSlotInstrument(slotIndex: 0))
+        XCTAssertFalse(bridge.collectRetiredInstrument())
+        XCTAssertEqual(bridge.evictUnusedSamples(), 0)
+        XCTAssertNil(bridge.tryGetSf2Metrics())
+
+        // Neither destroy nor either teardown may finish while load is still blocked.
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 0.1), .timedOut)
+        XCTAssertEqual(teardown1Done.wait(timeout: .now() + 0.05), .timedOut)
+        XCTAssertEqual(teardown2Done.wait(timeout: .now() + 0.05), .timedOut)
+
+        // 5. Release the in-flight load; destroy must enter, and neither teardown may return while blocked.
+        releaseLoad.signal()
+        XCTAssertEqual(loadDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(destroyEntered.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(teardown1Done.wait(timeout: .now() + 0.05), .timedOut)
+        XCTAssertEqual(teardown2Done.wait(timeout: .now() + 0.05), .timedOut)
+
+        // 6. Release destroy; verify .finishedDestroyed, single destroy call, and both callers saw completion.
+        releaseDestroy.signal()
+        XCTAssertEqual(finishedDestroyed.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(teardown1Done.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(teardown2Done.wait(timeout: .now() + 2.0), .success)
+
+        destroyCountLock.lock()
+        let finalDestroyCount = destroyCount
+        destroyCountLock.unlock()
+        XCTAssertEqual(finalDestroyCount, 1)
+        XCTAssertTrue(teardown1SawDestroyDone)
+        XCTAssertTrue(teardown2SawDestroyDone)
+    }
+}

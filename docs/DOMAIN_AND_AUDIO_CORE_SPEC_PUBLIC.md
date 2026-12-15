@@ -30,3 +30,20 @@
 
 - `CoreAudioCoreBridge`: Serializes control-plane MIDI and arpeggiator commands onto a dedicated serial `DispatchQueue` and exposes a lock-free `renderCallback` for `RemoteIO` or `AVAudioEngine` via `AudioCoreHostAdapter`.
 - `scripts/check_rt_safety.py`: Static checker verifying zero forbidden platform imports in `InPraiseDomain` and zero locks/blocking calls in the audio render path.
+
+
+## 4. SF2 Control-Plane Contract & Swift Bridge
+
+The C ABI exposes the engine-owned memory budget and sample pool through WKAudioCore. The control-plane operations include:
+
+- Creation with an explicit SF2 budget through wk_core_create_with_budget.
+- Slot SoundFont loading through wk_core_load_slot_sf2.
+- Slot clearing and safe retired-resource collection.
+- Eviction of unused sample-pool entries.
+- Runtime budget, sample-pool, and active-voice metrics.
+
+The Swift CoreAudioCoreBridge provides typed request validation and typed error/metrics values for these operations. It uses a lifecycle state guarded by NSCondition; admitted control reads are counted, new reads are rejected once teardown begins, and the C ABI handle is destroyed exactly once after the admitted operations and callbacks have drained. All SF2 management calls remain off the audio render thread.
+
+## 5. Current Verification Boundary
+
+M3-3A1 has passed source/static review. The required exact-head macOS validation remains the combination of the RT-safety checker, Swift package tests, and the generic iOS Simulator SDK build. Physical iPad performance and hardware MIDI gates are not proven by simulator CI.
